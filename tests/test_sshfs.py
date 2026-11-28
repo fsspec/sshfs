@@ -17,6 +17,7 @@ from asyncssh.sftp import (
     SFTPFailure,
     SFTPName,
     SFTPOpUnsupported,
+    SFTPPermissionDenied,
 )
 
 from sshfs import SSHFileSystem
@@ -223,7 +224,7 @@ def test_relative_put_and_pipe(fs, tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("operation", ["copy", "checksum"])
 def test_bytes_shell_error_with_non_utf8_name(fs_bytes, tmp_path, operation):
-    path = os.fsencode(tmp_path) + b"/missing-caf\xe9"
+    path = os.fsencode(tmp_path) + b"/missing-\xff"
     with pytest.raises(FileNotFoundError):
         if operation == "copy":
             fs_bytes.cp_file(path, path + b"-copy")
@@ -231,6 +232,49 @@ def test_bytes_shell_error_with_non_utf8_name(fs_bytes, tmp_path, operation):
             fs_bytes.checksum(path)
     # The error must not close the connection
     assert fs_bytes.ls(os.fsencode(tmp_path)) == []
+
+
+def test_bytes_shell_commands_with_non_utf8_name(fs_bytes, tmp_path):
+    # mock-ssh-server decodes SFTP paths as UTF-8, so only the methods that
+    # run shell commands can be tested with a name that isn't valid UTF-8
+    path = os.fsencode(tmp_path) + b"/name-\xff"
+    try:
+        with open(path, "wb") as file:
+            file.write(b"data")
+    except OSError:
+        pytest.skip("the filesystem rejects names that aren't valid UTF-8")
+    assert fs_bytes.checksum(path) == hashlib.md5(b"data").hexdigest()
+    fs_bytes.cp_file(path, path + b"-copy")
+    with open(path + b"-copy", "rb") as file:
+        assert file.read() == b"data"
+
+
+def test_shell_commands_with_leading_dash(fs, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "-r").write_bytes(b"data")
+    fs.cp_file("-r", "-r-copy")
+    assert (tmp_path / "-r-copy").read_bytes() == b"data"
+    assert fs.checksum("-r") == hashlib.md5(b"data").hexdigest()
+
+
+@pytest.mark.parametrize("path", ["/file", b"/file"])
+def test_put_file_at_root_with_mkdir_denied(fs, tmp_path, monkeypatch, path):
+    # Some servers, such as chrooted ones, deny mkdir("/"). The upload itself
+    # is stubbed out, since the tests can't write to "/".
+    async def mkdir(self, path, *args, **kwargs):
+        raise SFTPPermissionDenied("Permission denied")
+
+    uploads = []
+
+    async def put(self, lpath, rpath, **kwargs):
+        uploads.append(rpath)
+
+    monkeypatch.setattr(SFTPClient, "mkdir", mkdir)
+    monkeypatch.setattr(SFTPClient, "put", put)
+    source = tmp_path / "source"
+    source.write_bytes(b"data")
+    fs.put_file(str(source), path)
+    assert uploads == [path]
 
 
 def test_bytes_relative_upload_and_download(fs_bytes, tmp_path, monkeypatch):
@@ -261,11 +305,9 @@ def test_bytes_file_operations(fs_bytes, tmp_path, operation):
         destination.parent.mkdir()
         fs_bytes.cp_file(os.fsencode(local), path)
     else:
-        assert (
-            fs_bytes.checksum(os.fsencode(local))
-            == hashlib.md5(data).hexdigest()
-        )
-        return
+        destination.parent.mkdir()
+        destination.write_bytes(data)
+        assert fs_bytes.checksum(path) == hashlib.md5(data).hexdigest()
     assert destination.read_bytes() == data
 
 
@@ -371,6 +413,16 @@ def test_move_copy_fallback_failure_keeps_source(
         fs.mv(remote_dir + "/a.txt", remote_dir + "/missing/b.txt")
 
     assert fs.cat_file(remote_dir + "/a.txt") == b"data"
+
+
+def test_bytes_move_copy_fallback(fs_bytes, tmp_path, no_posix_rename):
+    source = tmp_path / "a file ' $name"
+    source.write_bytes(b"data")
+
+    fs_bytes.mv(os.fsencode(source), os.fsencode(tmp_path / "moved"))
+
+    assert not source.exists()
+    assert (tmp_path / "moved").read_bytes() == b"data"
 
 
 def test_copy(fs, remote_dir):

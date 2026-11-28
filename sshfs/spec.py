@@ -238,7 +238,7 @@ class SSHFileSystem(AsyncFileSystem):
         return info
 
     @wrap_exceptions
-    async def _modified(self, path: str, **kwargs) -> datetime:
+    async def _modified(self, path: str | bytes, **kwargs) -> datetime:
         path_info = await self._info(path)
         return path_info["mtime"]
 
@@ -270,8 +270,7 @@ class SSHFileSystem(AsyncFileSystem):
         **kwargs,
     ):
         rpath = self._strip_protocol(rpath)
-        if parent := self._parent(rpath):
-            await self._makedirs(parent, exist_ok=True)
+        await self._makedirs_parent(rpath)
         async with self._pool.get() as channel:
             await channel.put(
                 lpath,
@@ -297,7 +296,7 @@ class SSHFileSystem(AsyncFileSystem):
     async def _cp_file(self, lpath, rpath, **kwargs):
         lpath = self._strip_protocol(lpath)
         rpath = self._strip_protocol(rpath)
-        await self._execute_with_paths(b"cp %s %s", lpath, rpath)
+        await self._execute_with_paths(b"cp -- %s %s", lpath, rpath)
 
     @wrap_exceptions
     async def _ls(self, path, detail=True, **kwargs):
@@ -339,6 +338,13 @@ class SSHFileSystem(AsyncFileSystem):
         attrs = asyncssh.SFTPAttrs(permissions=permissions)
         async with self._pool.get() as channel:
             await channel.makedirs(path, exist_ok=exist_ok, attrs=attrs)
+
+    async def _makedirs_parent(self, path):
+        parent = self._parent(path)
+        # The home directory ("") and the root ("/") always exist, and some
+        # servers deny mkdir("/"), which makes makedirs("/") fail.
+        if parent.rstrip(_sep(parent)):
+            await self._makedirs(parent, exist_ok=True)
 
     mkdir = sync_wrapper(_mkdir)
     makedirs = sync_wrapper(_makedirs)
@@ -387,10 +393,10 @@ class SSHFileSystem(AsyncFileSystem):
         path = self._strip_protocol(path)
         system = await self._get_system()
         if system == "Linux":
-            command = b"md5sum %s"
+            command = b"md5sum -- %s"
             part = 0
         elif system == "Darwin":
-            command = b"md5 %s"
+            command = b"md5 -- %s"
             part = -1
         else:
             raise ValueError(f"{system!r} doesn't support checksum operation")
@@ -423,9 +429,11 @@ class SSHFileSystem(AsyncFileSystem):
 
     async def _execute_with_paths(self, command, *paths):
         """Execute a shell command with str or bytes paths quoted into it."""
+        # asyncssh sends a bytes command as is, so paths that aren't valid
+        # UTF-8 reach the shell unchanged.
         command %= tuple(map(_quote, paths))
-        # Output can include file names that aren't valid UTF-8, and
-        # failing to decode it strictly closes the SSH connection.
+        # Output can include those paths, and failing to decode it strictly
+        # closes the SSH connection.
         return await self._execute(command, errors="replace")
 
     def _open(self, path, *args, **kwargs):
@@ -444,8 +452,7 @@ class SSHFileSystem(AsyncFileSystem):
     async def _pipe_file(self, path, data, chunksize=50 * 2**20, **kwargs):
         """Asynchronously writes the given data to a remote file in chunks."""
         path = self._strip_protocol(path)
-        if parent := self._parent(path):
-            await self._makedirs(parent, exist_ok=True)
+        await self._makedirs_parent(path)
 
         async with self._pool.get() as channel:
             async with channel.open(path, "wb") as f:
