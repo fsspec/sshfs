@@ -280,7 +280,7 @@ class SSHFileSystem(AsyncFileSystem):
     async def _cp_file(self, lpath, rpath, **kwargs):
         lpath = self._strip_protocol(lpath)
         rpath = self._strip_protocol(rpath)
-        cmd = f"cp {shlex.quote(lpath)} {shlex.quote(rpath)}"
+        cmd = f"cp -- {shlex.quote(lpath)} {shlex.quote(rpath)}"
         await self._execute(cmd)
 
     @wrap_exceptions
@@ -379,7 +379,7 @@ class SSHFileSystem(AsyncFileSystem):
         else:
             raise ValueError(f"{system!r} doesn't support checksum operation")
 
-        cmd = f"{command} {shlex.quote(path)}"
+        cmd = f"{command} -- {shlex.quote(path)}"
         result = await self._execute(cmd)
 
         parts = result.stdout.strip().split()

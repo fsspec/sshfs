@@ -282,6 +282,18 @@ def test_checksum(fs, remote_dir):
     assert fs.checksum(remote_dir + "/a.txt") == checksum
 
 
+def test_shell_commands_with_leading_dash(fs, tmp_path, monkeypatch):
+    # A relative path is the only way to start a name with "-". The mock
+    # server resolves it against the current directory.
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "-r").write_bytes(b"data")
+
+    fs.cp_file("-r", "-r-copy")
+
+    assert (tmp_path / "-r-copy").read_bytes() == b"data"
+    assert fs.checksum("-r") == hashlib.md5(b"data").hexdigest()
+
+
 def test_ls(fs, remote_dir, plain_remote_dir):
     fs.mkdir(remote_dir + "dir/")
     files = set()
