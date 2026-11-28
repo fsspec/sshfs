@@ -33,10 +33,6 @@ _SHELL_CHANNELS = 2
 _DEFAULT_MAX_SESSIONS = 10
 
 
-def _sep(path):
-    return b"/" if isinstance(path, bytes) else "/"
-
-
 def _quote(path):
     """Quote a str or bytes path for a POSIX shell, as bytes."""
     if isinstance(path, str):
@@ -141,7 +137,11 @@ class SSHFileSystem(AsyncFileSystem):
     @classmethod
     def _parent(cls, path):
         path = cls._strip_protocol(path)
-        return posixpath.dirname(path.rstrip(_sep(path)) or path)
+        if isinstance(path, bytes):
+            # The same result as fsspec's _parent gives for the str path,
+            # whose trailing slashes _strip_protocol removes
+            return path.rstrip(b"/").rpartition(b"/")[0]
+        return super()._parent(path)
 
     @wrap_exceptions
     async def _connect(
@@ -230,7 +230,7 @@ class SSHFileSystem(AsyncFileSystem):
             attributes = await channel.stat(path)
 
         info = self._decode_attributes(attributes)
-        sep = _sep(path)
+        sep = b"/" if isinstance(path, bytes) else "/"
         path = path.rstrip(sep)
         if info["type"] == "directory":
             path += sep
@@ -270,7 +270,7 @@ class SSHFileSystem(AsyncFileSystem):
         **kwargs,
     ):
         rpath = self._strip_protocol(rpath)
-        await self._makedirs_parent(rpath)
+        await self._makedirs(self._parent(rpath), exist_ok=True)
         async with self._pool.get() as channel:
             await channel.put(
                 lpath,
@@ -296,7 +296,7 @@ class SSHFileSystem(AsyncFileSystem):
     async def _cp_file(self, lpath, rpath, **kwargs):
         lpath = self._strip_protocol(lpath)
         rpath = self._strip_protocol(rpath)
-        await self._execute_with_paths(b"cp -- %s %s", lpath, rpath)
+        await self._execute_with_paths(b"cp %s %s", lpath, rpath)
 
     @wrap_exceptions
     async def _ls(self, path, detail=True, **kwargs):
@@ -338,13 +338,6 @@ class SSHFileSystem(AsyncFileSystem):
         attrs = asyncssh.SFTPAttrs(permissions=permissions)
         async with self._pool.get() as channel:
             await channel.makedirs(path, exist_ok=exist_ok, attrs=attrs)
-
-    async def _makedirs_parent(self, path):
-        parent = self._parent(path)
-        # The home directory ("") and the root ("/") always exist, and some
-        # servers deny mkdir("/"), which makes makedirs("/") fail.
-        if parent.rstrip(_sep(parent)):
-            await self._makedirs(parent, exist_ok=True)
 
     mkdir = sync_wrapper(_mkdir)
     makedirs = sync_wrapper(_makedirs)
@@ -393,10 +386,10 @@ class SSHFileSystem(AsyncFileSystem):
         path = self._strip_protocol(path)
         system = await self._get_system()
         if system == "Linux":
-            command = b"md5sum -- %s"
+            command = b"md5sum %s"
             part = 0
         elif system == "Darwin":
-            command = b"md5 -- %s"
+            command = b"md5 %s"
             part = -1
         else:
             raise ValueError(f"{system!r} doesn't support checksum operation")
@@ -452,7 +445,7 @@ class SSHFileSystem(AsyncFileSystem):
     async def _pipe_file(self, path, data, chunksize=50 * 2**20, **kwargs):
         """Asynchronously writes the given data to a remote file in chunks."""
         path = self._strip_protocol(path)
-        await self._makedirs_parent(path)
+        await self._makedirs(self._parent(path), exist_ok=True)
 
         async with self._pool.get() as channel:
             async with channel.open(path, "wb") as f:

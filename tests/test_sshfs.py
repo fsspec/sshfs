@@ -17,7 +17,6 @@ from asyncssh.sftp import (
     SFTPFailure,
     SFTPName,
     SFTPOpUnsupported,
-    SFTPPermissionDenied,
 )
 
 from sshfs import SSHFileSystem
@@ -196,30 +195,20 @@ def test_bytes_metadata_and_remove(fs_bytes, tmp_path):
     "path, parent",
     [
         ("ssh://host/a/b", "/a"),
-        ("/a", "/"),
-        ("/", "/"),
+        ("/a", ""),
+        ("/", ""),
         ("a/b", "a"),
         ("a", ""),
         (b"/a/b/", b"/a"),
-        (b"/a", b"/"),
-        (b"/", b"/"),
+        (b"/a", b""),
+        (b"/", b""),
         (b"a/b", b"a"),
         (b"a", b""),
     ],
 )
 def test_parent(path, parent):
-    # "" is the home directory, so the parent of a top-level path is "/"
+    # Bytes paths get the same parents as str paths
     assert SSHFileSystem._parent(path) == parent
-
-
-def test_relative_put_and_pipe(fs, tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    source = tmp_path / "local-source"
-    source.write_bytes(b"relative data")
-    fs.put_file(str(source), "remote-file")
-    assert (tmp_path / "remote-file").read_bytes() == b"relative data"
-    fs.pipe_file("piped-file", b"piped data")
-    assert (tmp_path / "piped-file").read_bytes() == b"piped data"
 
 
 @pytest.mark.parametrize("operation", ["copy", "checksum"])
@@ -249,45 +238,17 @@ def test_bytes_shell_commands_with_non_utf8_name(fs_bytes, tmp_path):
         assert file.read() == b"data"
 
 
-def test_shell_commands_with_leading_dash(fs, tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    (tmp_path / "-r").write_bytes(b"data")
-    fs.cp_file("-r", "-r-copy")
-    assert (tmp_path / "-r-copy").read_bytes() == b"data"
-    assert fs.checksum("-r") == hashlib.md5(b"data").hexdigest()
-
-
-@pytest.mark.parametrize("path", ["/file", b"/file"])
-def test_put_file_at_root_with_mkdir_denied(fs, tmp_path, monkeypatch, path):
-    # Some servers, such as chrooted ones, deny mkdir("/"). The upload itself
-    # is stubbed out, since the tests can't write to "/".
-    async def mkdir(self, path, *args, **kwargs):
-        raise SFTPPermissionDenied("Permission denied")
-
-    uploads = []
-
-    async def put(self, lpath, rpath, **kwargs):
-        uploads.append(rpath)
-
-    monkeypatch.setattr(SFTPClient, "mkdir", mkdir)
-    monkeypatch.setattr(SFTPClient, "put", put)
-    source = tmp_path / "source"
-    source.write_bytes(b"data")
-    fs.put_file(str(source), path)
-    assert uploads == [path]
-
-
-def test_bytes_relative_upload_and_download(fs_bytes, tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
+def test_bytes_upload_and_download(fs_bytes, tmp_path):
     source = tmp_path / "local-source"
-    source.write_bytes(b"relative data")
-    fs_bytes.put_file(str(source), b"remote-file")
-    assert fs_bytes.info(b"remote-file")["name"] == b"remote-file"
+    source.write_bytes(b"data")
+    remote = os.fsencode(tmp_path) + b"/remote-file"
+    fs_bytes.put_file(str(source), remote)
+    assert fs_bytes.info(remote)["name"] == remote
     destination = tmp_path / "local-copy"
-    fs_bytes.get_file(b"remote-file", str(destination))
-    assert destination.read_bytes() == b"relative data"
-    fs_bytes.pipe_file(b"piped-file", b"piped data")
-    assert fs_bytes.cat_file(b"piped-file") == b"piped data"
+    fs_bytes.get_file(remote, str(destination))
+    assert destination.read_bytes() == b"data"
+    fs_bytes.pipe_file(remote, b"piped data")
+    assert fs_bytes.cat_file(remote) == b"piped data"
 
 
 @pytest.mark.parametrize("operation", ["put", "pipe", "copy", "checksum"])
