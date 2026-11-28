@@ -606,3 +606,36 @@ def test_pipe_file(fs, remote_dir):
         assert (
             f.read() == test_data
         ), "The data read from the file does not match the data written."
+
+
+def test_put_and_pipe_relative_path(fs, tmp_path, monkeypatch):
+    # The mock server resolves relative paths against the current directory
+    monkeypatch.chdir(tmp_path)
+    source = tmp_path / "source"
+    source.write_bytes(b"data")
+
+    fs.put_file(str(source), "put-file")
+    fs.pipe_file("pipe-file", b"data")
+
+    assert (tmp_path / "put-file").read_bytes() == b"data"
+    assert (tmp_path / "pipe-file").read_bytes() == b"data"
+
+
+def test_put_file_top_level_path(fs, tmp_path, monkeypatch):
+    # The tests can't write to "/", so the upload is stubbed out
+    async def makedirs(*args, **kwargs):
+        pytest.fail("the root always exists")
+
+    uploads = []
+
+    async def put(self, lpath, rpath, **kwargs):
+        uploads.append(rpath)
+
+    monkeypatch.setattr(fs, "_makedirs", makedirs)
+    monkeypatch.setattr(SFTPClient, "put", put)
+    source = tmp_path / "source"
+    source.write_bytes(b"data")
+
+    fs.put_file(str(source), "/file")
+
+    assert uploads == ["/file"]
