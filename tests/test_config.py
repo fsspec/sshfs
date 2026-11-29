@@ -45,7 +45,7 @@ def test_config_expansions(tmpdir):
         ProxyCommand ssh proxy nc %h %p
     """,
     )
-    # asyncssh >= 2.24.2 returns the command split into arguments
+    # asyncssh 2.16.0 to 2.24.1 returns a string, other versions a list
     assert config.get("ProxyCommand") in (
         ["ssh", "proxy", "nc", "base.dvc.org", "222"],
         "ssh proxy nc base.dvc.org 222",
