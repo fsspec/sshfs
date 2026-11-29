@@ -1,20 +1,25 @@
-import asyncio
 import hashlib
+import os
 import posixpath
 import secrets
-import tempfile
 import warnings
 from concurrent import futures
-from datetime import datetime, timedelta, timezone
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime
+from importlib.metadata import entry_points
 from pathlib import Path
 from types import SimpleNamespace
 
+import asyncssh
 import fsspec
 import pytest
-from asyncssh import ProcessError
-from asyncssh.misc import ChannelOpenError
-from asyncssh.sftp import SFTPAttrs, SFTPFailure
-from importlib_metadata import entry_points
+from asyncssh.sftp import (
+    SFTPAttrs,
+    SFTPClient,
+    SFTPFailure,
+    SFTPNoSuchPath,
+    SFTPOpUnsupported,
+)
 
 from sshfs import SSHFileSystem
 from sshfs.file import SSHFile
@@ -38,17 +43,22 @@ def ssh_server():
         yield server
 
 
-@pytest.fixture(scope="session")
-def base_remote_dir():
-    with tempfile.TemporaryDirectory() as path:
-        yield path
-
-
 @pytest.fixture
-def remote_dir(fs, base_remote_dir, request):
-    directory = posixpath.join(base_remote_dir, request.node.name).rstrip("/")
-    fs.mkdir(directory)
-    yield directory
+def plain_remote_dir(tmp_path):
+    directory = tmp_path / "remote"
+    directory.mkdir()
+    return str(directory)
+
+
+@pytest.fixture(params=["plain", "ssh", "sftp"])
+def remote_dir(plain_remote_dir, ssh_server, request):
+    if request.param == "plain":
+        return plain_remote_dir
+
+    return (
+        f"{request.param}://user@"
+        f"{ssh_server.host}:{ssh_server.port}{plain_remote_dir}"
+    )
 
 
 @pytest.fixture
@@ -74,6 +84,19 @@ def fs_hard_queue(ssh_server, user="user"):
     )
 
 
+@pytest.fixture
+def non_utf8_file(tmp_path):
+    # The mock server encodes SFTP names as strict UTF-8, so only the methods
+    # that run shell commands can be tested with names that aren't valid UTF-8
+    path = os.fsencode(tmp_path) + b"/name-\xff"
+    try:
+        with open(path, "wb") as file:
+            file.write(b"data")
+    except OSError:
+        pytest.skip("the filesystem rejects names that aren't valid UTF-8")
+    return os.fsdecode(path)
+
+
 def strip_keys(info):
     for key in ["name", "time", "mtime", "atime"]:
         info.pop(key, None)
@@ -91,9 +114,9 @@ def test_fsspec_registration(ssh_server):
         assert isinstance(fs, SSHFileSystem)
 
 
-def test_fsspec_url_parsing(ssh_server, remote_dir, user="user"):
+def test_fsspec_url_parsing(ssh_server, plain_remote_dir, user="user"):
     for ep in list(entry_points(group="fsspec.specs")):
-        url = f"{ep.name}://{user}@{ssh_server.host}:{ssh_server.port}/{remote_dir}/file"
+        url = f"{ep.name}://{user}@{ssh_server.host}:{ssh_server.port}/{plain_remote_dir}/file"
         with fsspec.open(url, "w", client_keys=[USERS[user]]) as file:
             # Check the underlying file system.
             file_fs = file.buffer.fs
@@ -106,7 +129,20 @@ def test_fsspec_url_parsing(ssh_server, remote_dir, user="user"):
             }
 
 
-def test_sftp_client_kwargs(ssh_server, base_remote_dir, user="user"):
+@pytest.mark.parametrize("protocol", ["ssh", "sftp"])
+def test_url_host_is_ignored(fs, plain_remote_dir, protocol):
+    path = plain_remote_dir + "/a.txt"
+    with fs.open(path, "wb") as stream:
+        stream.write(b"data")
+
+    url = f"{protocol}://other-host:12345{path}"
+    assert fs.cat_file(url) == b"data"
+
+    fs.rm(url)
+    assert not fs.exists(path)
+
+
+def test_sftp_client_kwargs(ssh_server, tmp_path, user="user"):
     fs = SSHFileSystem(
         host=ssh_server.host,
         port=ssh_server.port,
@@ -114,16 +150,28 @@ def test_sftp_client_kwargs(ssh_server, base_remote_dir, user="user"):
         client_keys=[USERS[user]],
         sftp_client_kwargs={"sftp_version": 3},
     )
-    assert fs._pool.sftp_client_kwargs == {"sftp_version": 3}
+    assert fs._pool.sftp_client_kwargs == {
+        "path_errors": "surrogateescape",
+        "sftp_version": 3,
+    }
 
-    file = posixpath.join(base_remote_dir, "sftp_client_kwargs_probe")
+    file = posixpath.join(tmp_path, "sftp_client_kwargs_probe")
     fs.touch(file)
     assert fs.exists(file)
 
 
-def test_sftp_client_kwargs_path_encoding(
-    ssh_server, base_remote_dir, user="user"
-):
+def test_sftp_client_kwargs_path_errors(ssh_server, user="user"):
+    fs = SSHFileSystem(
+        host=ssh_server.host,
+        port=ssh_server.port,
+        username=user,
+        client_keys=[USERS[user]],
+        sftp_client_kwargs={"path_errors": "strict"},
+    )
+    assert fs._pool.sftp_client_kwargs == {"path_errors": "strict"}
+
+
+def test_sftp_client_kwargs_path_encoding(ssh_server, tmp_path, user="user"):
     # path_encoding=None makes asyncssh deliver remote paths as raw
     # bytes instead of str, for servers with non-UTF-8 file names (#39).
     fs = SSHFileSystem(
@@ -134,7 +182,7 @@ def test_sftp_client_kwargs_path_encoding(
         sftp_client_kwargs={"path_encoding": None},
     )
 
-    directory = Path(base_remote_dir) / "path_encoding_probe"
+    directory = tmp_path / "path_encoding_probe"
     directory.mkdir()
     (directory / "data.txt").write_bytes(b"data")
 
@@ -143,27 +191,27 @@ def test_sftp_client_kwargs_path_encoding(
     assert fs.cat_file(encoded + b"/data.txt") == b"data"
 
 
-def test_info(fs, remote_dir):
+def test_info(fs, remote_dir, plain_remote_dir):
     fs.touch(remote_dir + "/a.txt")
     details = fs.info(remote_dir + "/a.txt")
     assert details["type"] == "file"
-    assert details["name"] == remote_dir + "/a.txt"
+    assert details["name"] == plain_remote_dir + "/a.txt"
     assert details["size"] == 0
 
     fs.mkdir(remote_dir + "/dir")
     details = fs.info(remote_dir + "/dir")
     assert details["type"] == "directory"
-    assert details["name"] == remote_dir + "/dir/"
+    assert details["name"] == plain_remote_dir + "/dir/"
 
     details = fs.info(remote_dir + "/dir/")
-    assert details["name"] == remote_dir + "/dir/"
+    assert details["name"] == plain_remote_dir + "/dir/"
 
 
 def test_info_timestamps_are_tz_aware_utc(fs, remote_dir):
     fs.touch(remote_dir + "/a.txt")
     details = fs.info(remote_dir + "/a.txt")
     for key in ["time", "mtime"]:
-        assert details[key].tzinfo == timezone.utc
+        assert details[key].tzinfo == UTC
 
 
 def test_decode_attributes_missing_timestamps(fs):
@@ -175,30 +223,57 @@ def test_decode_attributes_missing_timestamps(fs):
     assert details["mtime"] is None
 
 
-def test_move(fs, remote_dir):
+@pytest.fixture
+def no_posix_rename(monkeypatch):
+    # Force the copy + delete fallback in SSHFileSystem._mv.
+    async def posix_rename(*args, **kwargs):
+        raise SFTPOpUnsupported("posix_rename is unsupported")
+
+    monkeypatch.setattr(SFTPClient, "posix_rename", posix_rename)
+
+
+def test_move_posix_rename(fs, remote_dir, monkeypatch):
+    # The mock server doesn't advertise posix-rename, so without this
+    # patch mv would always take the copy fallback.
+    async def posix_rename(self, oldpath, newpath):
+        await self.rename(oldpath, newpath)
+
+    async def cp_file(*args, **kwargs):
+        pytest.fail("mv must not fall back to copying")
+
+    monkeypatch.setattr(SFTPClient, "posix_rename", posix_rename)
+    monkeypatch.setattr(fs, "_cp_file", cp_file)
+
     fs.touch(remote_dir + "/a.txt")
     initial_info = fs.info(remote_dir + "/a.txt")
 
-    fs.move(remote_dir + "/a.txt", remote_dir + "/b.txt")
-    secondary_info = fs.info(remote_dir + "/b.txt")
+    fs.mv(remote_dir + "/a.txt", remote_dir + "/b.txt")
 
     assert not fs.exists(remote_dir + "/a.txt")
-    assert fs.exists(remote_dir + "/b.txt")
-
+    secondary_info = fs.info(remote_dir + "/b.txt")
     initial_info.pop("name")
     secondary_info.pop("name")
-
-    initial_mtime = initial_info.pop("mtime")
-    initial_atime = initial_info.pop("time")
-    secondary_mtime = secondary_info.pop("mtime")
-    secondary_atime = secondary_info.pop("time")
-    assert abs(secondary_mtime - initial_mtime) <= timedelta(
-        seconds=1
-    ), "mtime differs more than expected"
-    assert abs(secondary_atime - initial_atime) <= timedelta(
-        seconds=1
-    ), "atime differs more than expected"
     assert initial_info == secondary_info
+
+
+def test_move_copy_fallback(fs, remote_dir, no_posix_rename):
+    fs.pipe_file(remote_dir + "/a.txt", b"data")
+
+    fs.mv(remote_dir + "/a.txt", remote_dir + "/b.txt")
+
+    assert not fs.exists(remote_dir + "/a.txt")
+    assert fs.cat_file(remote_dir + "/b.txt") == b"data"
+
+
+def test_move_copy_fallback_failure_keeps_source(
+    fs, remote_dir, no_posix_rename
+):
+    fs.pipe_file(remote_dir + "/a.txt", b"data")
+
+    with pytest.raises(FileNotFoundError):
+        fs.mv(remote_dir + "/a.txt", remote_dir + "/missing/b.txt")
+
+    assert fs.cat_file(remote_dir + "/a.txt") == b"data"
 
 
 def test_copy(fs, remote_dir):
@@ -212,6 +287,29 @@ def test_copy(fs, remote_dir):
     assert fs.exists(remote_dir + "/b.txt")
 
     assert strip_keys(initial_info) == strip_keys(secondary_info)
+
+
+def test_cp_file_leading_dash(fs, tmp_path, monkeypatch):
+    # A relative path is the only way to start a name with "-". The mock
+    # server resolves it against the current directory.
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "-r").write_bytes(b"data")
+    fs.cp_file("-r", "-r-copy")
+    assert (tmp_path / "-r-copy").read_bytes() == b"data"
+
+
+def test_cp_file_non_utf8_name(fs, non_utf8_file):
+    fs.cp_file(non_utf8_file, non_utf8_file + "-copy")
+    with open(non_utf8_file + "-copy", "rb") as file:
+        assert file.read() == b"data"
+
+
+def test_cp_file_missing_non_utf8_name(fs, tmp_path):
+    path = str(tmp_path) + "/missing-\udcff"
+    with pytest.raises(FileNotFoundError):
+        fs.cp_file(path, path + "-copy")
+    # The error output must not close the connection
+    assert fs.ls(str(tmp_path)) == []
 
 
 def test_rm(fs, remote_dir):
@@ -232,6 +330,14 @@ def test_rm(fs, remote_dir):
     assert not fs.exists(remote_dir + "/dir")
 
 
+@pytest.mark.parametrize("name", ["back\\slash", "new\nline"])
+def test_checksum_escaped_name(fs, plain_remote_dir, name):
+    # GNU md5sum escapes these names in its output
+    (Path(plain_remote_dir) / name).write_bytes(b"data")
+    checksum = fs.checksum(plain_remote_dir + "/" + name)
+    assert checksum == hashlib.md5(b"data").hexdigest()
+
+
 def test_checksum(fs, remote_dir):
     data = b"iterative.ai"
 
@@ -242,69 +348,148 @@ def test_checksum(fs, remote_dir):
     assert fs.checksum(remote_dir + "/a.txt") == checksum
 
 
-@pytest.mark.parametrize(
-    "exception",
-    [
-        ChannelOpenError(2, "session failed"),
-        ProcessError(None, "uname", None, 127, None, 127, "", "uname failed"),
-    ],
-)
-@pytest.mark.parametrize(
-    "path, command",
-    [
-        ("/tmp/a.txt", "md5sum /tmp/a.txt"),
-        ("/tmp/a file.txt", "md5sum '/tmp/a file.txt'"),
-    ],
-)
-def test_checksum_falls_back_to_md5sum_when_uname_fails(
-    exception, path, command
+def test_checksum_runs_uname_once(
+    ssh_server, plain_remote_dir, monkeypatch, user="user"
 ):
-    checksum = "0123456789abcdef0123456789abcdef"
-    calls = []
-
-    class DummyFS:
-        _get_system = SSHFileSystem._get_system
-
-        async def _execute(self, command):
-            calls.append(command)
-            if command == "uname":
-                raise exception
-            return SimpleNamespace(stdout=f"{checksum}  /tmp/a.txt\n")
-
-    assert asyncio.run(SSHFileSystem._checksum(DummyFS(), path)) == checksum
-    assert calls == ["uname", command]
-
-
-def test_checksum_propagates_md5sum_failure():
-    calls = []
-    failure = ProcessError(
-        None, "md5sum", None, 1, None, 1, "", "checksum failed"
+    # A new instance, which hasn't run uname yet
+    fs = SSHFileSystem(
+        host=ssh_server.host,
+        port=ssh_server.port,
+        username=user,
+        client_keys=[USERS[user]],
+        skip_instance_cache=True,
     )
+    (Path(plain_remote_dir) / "a.txt").write_bytes(b"data")
+    commands = []
+    # The asyncssh connection class, SSHClientConnection
+    connection = type(fs.client)
+    run = connection.run
 
-    class DummyFS:
-        _get_system = SSHFileSystem._get_system
+    async def record(self, command, **kwargs):
+        commands.append(command)
+        return await run(self, command, **kwargs)
 
-        async def _execute(self, command):
-            calls.append(command)
-            if command == "uname":
-                raise ChannelOpenError(2, "session failed")
-            raise failure
+    monkeypatch.setattr(connection, "run", record)
+    path = plain_remote_dir + "/a.txt"
+    # Concurrent first calls, then a later one
+    with futures.ThreadPoolExecutor() as executor:
+        calls = [executor.submit(fs.checksum, path) for _ in range(3)]
+    for call in calls:
+        call.result()
+    fs.checksum(path)
 
-    with pytest.raises(ProcessError) as exc:
-        asyncio.run(SSHFileSystem._checksum(DummyFS(), "/tmp/a.txt"))
-    assert exc.value is failure
-    assert calls == ["uname", "md5sum /tmp/a.txt"]
+    assert commands.count("uname") == 1
 
 
-def test_ls(fs, remote_dir):
+@pytest.mark.parametrize(
+    "error",
+    [
+        # The server refuses to run uname
+        asyncssh.ChannelOpenError(
+            asyncssh.OPEN_REQUEST_SESSION_FAILED, "Session request failed"
+        ),
+        # uname runs and fails
+        asyncssh.ProcessError(
+            None, "uname", None, 127, None, 127, "", "uname: not found"
+        ),
+    ],
+    ids=["refused", "fails"],
+)
+def test_checksum_without_uname(
+    ssh_server, plain_remote_dir, monkeypatch, error, user="user"
+):
+    # A new instance, which hasn't run uname yet
+    fs = SSHFileSystem(
+        host=ssh_server.host,
+        port=ssh_server.port,
+        username=user,
+        client_keys=[USERS[user]],
+        skip_instance_cache=True,
+    )
+    connection = type(fs.client)
+    run = connection.run
+
+    async def refuse_uname(self, command, **kwargs):
+        if command == "uname":
+            raise error
+        return await run(self, command, **kwargs)
+
+    monkeypatch.setattr(connection, "run", refuse_uname)
+    (Path(plain_remote_dir) / "a file.txt").write_bytes(b"data")
+
+    checksum = fs.checksum(plain_remote_dir + "/a file.txt")
+    assert checksum == hashlib.md5(b"data").hexdigest()
+    with pytest.raises(FileNotFoundError):
+        fs.checksum(plain_remote_dir + "/missing")
+
+
+@pytest.mark.parametrize("name", ["-", "-r"])
+def test_checksum_leading_dash(fs, tmp_path, monkeypatch, name):
+    # A relative path is the only way to start a name with "-". The mock
+    # server resolves it against the current directory.
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / name).write_bytes(b"data")
+    # md5sum and md5 read stdin when they get "-" or no file, and the
+    # command's stdin is never closed, so a regression hangs without timeout
+    checksum = fs.checksum(name, timeout=10)
+    assert checksum == hashlib.md5(b"data").hexdigest()
+
+
+def test_checksum_non_utf8_name(fs, non_utf8_file):
+    checksum = hashlib.md5(b"data").hexdigest()
+    assert fs.checksum(non_utf8_file) == checksum
+
+
+def test_checksum_missing_non_utf8_name(fs, tmp_path):
+    with pytest.raises(FileNotFoundError):
+        fs.checksum(str(tmp_path) + "/missing-\udcff")
+    # The error output must not close the connection
+    assert fs.ls(str(tmp_path)) == []
+
+
+def test_checksum_path_encoding(ssh_server, non_utf8_file, user="user"):
+    fs = SSHFileSystem(
+        host=ssh_server.host,
+        port=ssh_server.port,
+        username=user,
+        client_keys=[USERS[user]],
+        sftp_client_kwargs={"path_encoding": "latin-1"},
+    )
+    # Latin-1 decodes the file name b"name-\xff" as "name-ÿ"
+    path = os.fsencode(non_utf8_file).decode("latin-1")
+    assert fs.checksum(path) == hashlib.md5(b"data").hexdigest()
+
+
+def test_checksum_path_encoding_quoting(
+    ssh_server, tmp_path, monkeypatch, user="user"
+):
+    # HZ encodes "А" as b"~{'!~}", so quoting the path before encoding it
+    # would end the shell argument early and run the rest as a command
+    monkeypatch.chdir(tmp_path)
+    fs = SSHFileSystem(
+        host=ssh_server.host,
+        port=ssh_server.port,
+        username=user,
+        client_keys=[USERS[user]],
+        sftp_client_kwargs={"path_encoding": "hz"},
+    )
+    with pytest.raises(FileNotFoundError):
+        fs.checksum("А;touch injected;#")
+    assert not (tmp_path / "injected").exists()
+
+
+def test_ls(fs, remote_dir, plain_remote_dir):
     fs.mkdir(remote_dir + "dir/")
     files = set()
+    plain_files = set()
     for no in range(8):
         file = remote_dir + f"dir/test_{no}"
+        plain_file = plain_remote_dir + f"dir/test_{no}"
         fs.touch(file)
         files.add(file)
+        plain_files.add(plain_file)
 
-    assert set(fs.ls(remote_dir + "dir/", detail=False)) == files
+    assert set(fs.ls(remote_dir + "dir/", detail=False)) == plain_files
 
     dirs = fs.ls(remote_dir + "dir/")
     expected = [fs.info(file) for file in files]
@@ -316,7 +501,7 @@ def test_ls(fs, remote_dir):
     assert dirs == expected
 
 
-def test_walk(fs, remote_dir):
+def test_walk(fs, remote_dir, plain_remote_dir):
     fs.mkdir(remote_dir + "/a")
     fs.mkdir(remote_dir + "/a/b")
     fs.touch(remote_dir + "/a/f1")
@@ -327,8 +512,8 @@ def test_walk(fs, remote_dir):
         for root, dirs, files in fs.walk(remote_dir + "/a")
     }
     assert result == {
-        remote_dir + "/a": (["b"], ["f1"]),
-        remote_dir + "/a/b": ([], ["f2"]),
+        plain_remote_dir + "/a": (["b"], ["f1"]),
+        plain_remote_dir + "/a/b": ([], ["f2"]),
     }
 
 
@@ -345,6 +530,7 @@ def test_strip_protocol():
     # An explicit absolute root is preserved so walk("/") lists from the root.
     assert strip("/") == "/"
     assert strip("ssh://host/") == "/"
+    assert strip("sftp://host/") == "/"
     # Empty and relative paths still resolve against the home directory
     # instead of being redirected to the root.
     assert strip("") == ""
@@ -353,6 +539,30 @@ def test_strip_protocol():
     # Regular absolute paths are unaffected.
     assert strip("/foo/bar") == "/foo/bar"
     assert strip("ssh://host/foo/bar") == "/foo/bar"
+    assert strip("sftp://user:secret@host:2222/foo/bar") == "/foo/bar"
+    assert strip(b"/foo/\xff") == b"/foo/\xff"
+
+    # pathlib.Path
+    assert strip(Path("/foo/bar")) == "/foo/bar"
+
+    class PathLike(os.PathLike):
+        def __init__(self, path):
+            self.path = path
+
+        def __fspath__(self):
+            return self.path
+
+    assert strip(PathLike("/foo/bar")) == "/foo/bar"
+    assert strip(PathLike("ssh://host/foo/bar")) == "/foo/bar"
+    assert (
+        strip(PathLike("sftp://user:secret@host:2222/foo/bar")) == "/foo/bar"
+    )
+
+    # Path-like objects returning bytes must preserve non-UTF-8 paths.
+    assert strip(PathLike(b"/foo/\xff")) == b"/foo/\xff"
+
+    # list
+    assert strip(["foo/bar/1", "foo/bar/2"]) == ["foo/bar/1", "foo/bar/2"]
 
 
 def test_mkdir(fs, remote_dir):
@@ -381,6 +591,19 @@ def test_makedirs(fs, remote_dir):
         fs.makedirs(remote_dir + "dir/a/b/c/")
 
     fs.makedirs(remote_dir + "dir/a/b/c/", exist_ok=True)
+
+
+@pytest.mark.parametrize("path", ["", "/"])
+def test_makedirs_home_and_root(fs, path):
+    fs.makedirs(path, exist_ok=True)
+
+
+def test_mapper_top_level_key(fs, tmp_path, monkeypatch):
+    # FSMap creates the parent of every key it writes with makedirs. The
+    # mock server resolves relative paths against the current directory.
+    monkeypatch.chdir(tmp_path)
+    fs.get_mapper("")["a"] = b"data"
+    assert (tmp_path / "a").read_bytes() == b"data"
 
 
 def test_exceptions(fs, remote_dir):
@@ -519,14 +742,89 @@ def test_concurrent_operations(fs, remote_dir):
 
 
 @pytest.mark.parametrize("file_path", ["a.txt", "dir/a.txt"])
-def test_put_file(fs, remote_dir, file_path):
-    with tempfile.NamedTemporaryFile() as file:
-        file.file.write(b"data")
-        file.file.flush()
-        fs.put_file(file.name, remote_dir + f"/{file_path}")
+def test_put_file(fs, remote_dir, file_path, tmp_path):
+    local_file = tmp_path / "upload.txt"
+    local_file.write_bytes(b"data")
+    fs.put_file(str(local_file), remote_dir + f"/{file_path}")
 
     with fs.open(remote_dir + f"/{file_path}") as stream:
         assert stream.read() == b"data"
+
+
+@pytest.fixture
+def makedirs_calls(monkeypatch):
+    calls = []
+    makedirs = SFTPClient.makedirs
+
+    async def record(self, path, *args, **kwargs):
+        calls.append(path)
+        return await makedirs(self, path, *args, **kwargs)
+
+    monkeypatch.setattr(SFTPClient, "makedirs", record)
+    return calls
+
+
+def test_put_file_existing_directory(
+    fs, plain_remote_dir, tmp_path, makedirs_calls
+):
+    (tmp_path / "upload.txt").write_bytes(b"data")
+    fs.put_file(str(tmp_path / "upload.txt"), plain_remote_dir + "/a.txt")
+    assert makedirs_calls == []
+
+
+def test_put_file_missing_local_file(fs, plain_remote_dir, tmp_path):
+    with pytest.raises(FileNotFoundError):
+        fs.put_file(str(tmp_path / "missing"), plain_remote_dir + "/dir/a")
+    assert not (Path(plain_remote_dir) / "dir").exists()
+
+
+def test_put_file_relative_path(fs, tmp_path, monkeypatch):
+    # The mock server resolves relative paths against the current directory
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "upload.txt").write_bytes(b"data")
+    fs.put_file(str(tmp_path / "upload.txt"), "a.txt")
+    assert (tmp_path / "a.txt").read_bytes() == b"data"
+
+
+def test_put_file_top_level_path(fs, tmp_path, monkeypatch):
+    # The tests can't write to "/", so the upload is stubbed out
+    uploads = []
+
+    async def put(self, lpath, rpath, **kwargs):
+        uploads.append(rpath)
+
+    monkeypatch.setattr(SFTPClient, "put", put)
+    (tmp_path / "upload.txt").write_bytes(b"data")
+    fs.put_file(str(tmp_path / "upload.txt"), "/a.txt")
+    assert uploads == ["/a.txt"]
+
+
+@pytest.mark.parametrize("file_path", ["a.txt", "dir/a.txt"])
+def test_get_file(fs, remote_dir, file_path, tmp_path):
+    remote_file = remote_dir + f"/{file_path}"
+    fs.makedirs(posixpath.dirname(remote_file), exist_ok=True)
+
+    with fs.open(remote_file, "wb") as stream:
+        stream.write(b"data")
+
+    local_file = tmp_path / "downloaded.txt"
+    fs.get_file(remote_file, str(local_file))
+    assert local_file.read_bytes() == b"data"
+
+
+def test_get_recursive(fs, remote_dir, plain_remote_dir, tmp_path):
+    remote = Path(plain_remote_dir)
+    (remote / "dir").mkdir()
+    (remote / "empty").mkdir()
+    (remote / "a.txt").write_bytes(b"a")
+    (remote / "dir" / "b.txt").write_bytes(b"b")
+    local = tmp_path / "local"
+
+    fs.get(remote_dir + "/", str(local) + "/", recursive=True)
+
+    assert (local / "a.txt").read_bytes() == b"a"
+    assert (local / "dir" / "b.txt").read_bytes() == b"b"
+    assert (local / "empty").is_dir()
 
 
 def test_concurrency_for_raw_commands(fs, remote_dir):
@@ -551,13 +849,14 @@ def test_modified(fs, remote_dir):
     assert isinstance(modified, datetime)
 
 
-def test_cat_file_sync(fs, remote_dir):
+def test_cat_file_sync(fs, remote_dir, plain_remote_dir):
     # Define the content to write to the test file
     test_content = b"Test content for cat_file"
     test_file_path = remote_dir + "/test_file.txt"
+    test_plain_file_path = plain_remote_dir + "/test_file.txt"
 
     # Write content to the file synchronously
-    with open(test_file_path, "wb") as f:
+    with open(test_plain_file_path, "wb") as f:
         f.write(test_content)
 
     # Use the cat_file method to read the content back synchronously
@@ -579,3 +878,58 @@ def test_pipe_file(fs, remote_dir):
         assert (
             f.read() == test_data
         ), "The data read from the file does not match the data written."
+
+
+def test_pipe_file_existing_directory(fs, plain_remote_dir, makedirs_calls):
+    fs.pipe_file(plain_remote_dir + "/a.txt", b"data")
+    assert makedirs_calls == []
+
+
+def test_pipe_file_missing_directory(fs, plain_remote_dir, makedirs_calls):
+    fs.pipe_file(plain_remote_dir + "/dir/sub/a.txt", b"data")
+    assert (Path(plain_remote_dir) / "dir/sub/a.txt").read_bytes() == b"data"
+    assert makedirs_calls == [plain_remote_dir + "/dir/sub"]
+
+
+def test_pipe_file_missing_path_error(
+    fs, plain_remote_dir, makedirs_calls, monkeypatch
+):
+    # With SFTP v4 and later, servers can report a missing parent as
+    # SFTPNoSuchPath, which the mock server doesn't send
+    open_file = SFTPClient.open
+
+    def open(self, path, *args, **kwargs):
+        if not makedirs_calls:
+            raise SFTPNoSuchPath("No such path")
+        return open_file(self, path, *args, **kwargs)
+
+    monkeypatch.setattr(SFTPClient, "open", open)
+    fs.pipe_file(plain_remote_dir + "/dir/a.txt", b"data")
+    assert (Path(plain_remote_dir) / "dir/a.txt").read_bytes() == b"data"
+
+
+def test_pipe_file_relative_path(fs, tmp_path, monkeypatch):
+    # The mock server resolves relative paths against the current directory
+    monkeypatch.chdir(tmp_path)
+    fs.pipe_file("a.txt", b"data")
+    assert (tmp_path / "a.txt").read_bytes() == b"data"
+
+
+def test_pipe_file_top_level_path(fs, monkeypatch):
+    # The tests can't write to "/", so the file is written to memory
+    written = {}
+
+    class File:
+        def __init__(self, path):
+            self.path = path
+
+        async def write(self, data):
+            written[self.path] = data
+
+    @asynccontextmanager
+    async def open(self, path, mode):
+        yield File(path)
+
+    monkeypatch.setattr(SFTPClient, "open", open)
+    fs.pipe_file("/a.txt", b"data")
+    assert written == {"/a.txt": b"data"}
