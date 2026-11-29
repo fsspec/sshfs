@@ -47,6 +47,14 @@ def _quote(path):
     return b"'" + path.replace(b"'", b"'\\''") + b"'"
 
 
+def _escape_tilde(path):
+    """Keep a relative path whose first element is a file named "~" from
+    meaning the home directory."""
+    if isinstance(path, str) and (path == "~" or path.startswith("~/")):
+        return "./" + path
+    return path
+
+
 class SSHFileSystem(AsyncFileSystem):
     def __init__(
         self,
@@ -157,7 +165,9 @@ class SSHFileSystem(AsyncFileSystem):
         # Relative paths resolve against it.
         relative = stripped.removeprefix("/")
         if relative == "~" or relative.startswith("~/"):
-            return relative[2:].lstrip("/")
+            # Any "~" element left is a file named "~", and stays one when
+            # the path is stripped again
+            return _escape_tilde(relative[2:].lstrip("/"))
         return stripped
 
     @staticmethod
@@ -348,7 +358,9 @@ class SSHFileSystem(AsyncFileSystem):
             if file_attr.filename in ["", ".", ".."]:
                 continue
             info = self._decode_attributes(file_attr.attrs)
-            info["name"] = posixpath.join(path, file_attr.filename)
+            # A file named "~" in the home directory isn't the home directory
+            name = posixpath.join(path, file_attr.filename)
+            info["name"] = _escape_tilde(name)
             infos.append(info)
 
         # TODO: listings cache

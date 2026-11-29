@@ -635,6 +635,11 @@ def test_strip_protocol():
     # Only a whole "~" element counts.
     assert strip("~foo/bar") == "~foo/bar"
     assert strip("foo/~/bar") == "foo/~/bar"
+    # A file named "~" in the home directory keeps its name when stripped
+    # again, so ~/~/foo doesn't become ~/foo and then foo.
+    assert strip("~/~/foo") == "./~/foo"
+    for path in ["~/~/foo", "ssh://host/~/~", "~/foo/~", "./~/foo"]:
+        assert strip(strip(path)) == strip(path)
     # Regular absolute paths are unaffected.
     assert strip("/foo/bar") == "/foo/bar"
     assert strip("ssh://host/foo/bar") == "/foo/bar"
@@ -672,6 +677,21 @@ def test_home_directory_tilde(fs, ssh_server, tmp_path, monkeypatch):
 
     assert fs.cat_file(url) == b"data"
     assert fs.cat_file("~/a.txt") == b"data"
+
+
+def test_directory_named_tilde(fs, tmp_path, monkeypatch):
+    # The mock server resolves relative paths against the current directory
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "~").mkdir()
+    (tmp_path / "~" / "a.txt").write_bytes(b"inner")
+    (tmp_path / "a.txt").write_bytes(b"outer")
+
+    assert sorted(fs.ls("~", detail=False)) == ["./~", "a.txt"]
+    assert sorted(fs.find("~")) == ["./~/a.txt", "a.txt"]
+
+    fs.rm("~/~/a.txt")
+    assert not (tmp_path / "~" / "a.txt").exists()
+    assert (tmp_path / "a.txt").read_bytes() == b"outer"
 
 
 def test_mkdir(fs, remote_dir):
