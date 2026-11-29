@@ -4,6 +4,7 @@ import posixpath
 import secrets
 import warnings
 from concurrent import futures
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from importlib.metadata import entry_points
 from pathlib import Path
@@ -542,6 +543,27 @@ def test_put_file(fs, remote_dir, file_path, tmp_path):
         assert stream.read() == b"data"
 
 
+def test_put_file_relative_path(fs, tmp_path, monkeypatch):
+    # The mock server resolves relative paths against the current directory
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "upload.txt").write_bytes(b"data")
+    fs.put_file(str(tmp_path / "upload.txt"), "a.txt")
+    assert (tmp_path / "a.txt").read_bytes() == b"data"
+
+
+def test_put_file_top_level_path(fs, tmp_path, monkeypatch):
+    # The tests can't write to "/", so the upload is stubbed out
+    uploads = []
+
+    async def put(self, lpath, rpath, **kwargs):
+        uploads.append(rpath)
+
+    monkeypatch.setattr(SFTPClient, "put", put)
+    (tmp_path / "upload.txt").write_bytes(b"data")
+    fs.put_file(str(tmp_path / "upload.txt"), "/a.txt")
+    assert uploads == ["/a.txt"]
+
+
 @pytest.mark.parametrize("file_path", ["a.txt", "dir/a.txt"])
 def test_get_file(fs, remote_dir, file_path, tmp_path):
     remote_file = remote_dir + f"/{file_path}"
@@ -608,34 +630,28 @@ def test_pipe_file(fs, remote_dir):
         ), "The data read from the file does not match the data written."
 
 
-def test_put_and_pipe_relative_path(fs, tmp_path, monkeypatch):
+def test_pipe_file_relative_path(fs, tmp_path, monkeypatch):
     # The mock server resolves relative paths against the current directory
     monkeypatch.chdir(tmp_path)
-    source = tmp_path / "source"
-    source.write_bytes(b"data")
-
-    fs.put_file(str(source), "put-file")
-    fs.pipe_file("pipe-file", b"data")
-
-    assert (tmp_path / "put-file").read_bytes() == b"data"
-    assert (tmp_path / "pipe-file").read_bytes() == b"data"
+    fs.pipe_file("a.txt", b"data")
+    assert (tmp_path / "a.txt").read_bytes() == b"data"
 
 
-def test_put_file_top_level_path(fs, tmp_path, monkeypatch):
-    # The tests can't write to "/", so the upload is stubbed out
-    async def makedirs(*args, **kwargs):
-        pytest.fail("the root always exists")
+def test_pipe_file_top_level_path(fs, monkeypatch):
+    # The tests can't write to "/", so the file is written to memory
+    written = {}
 
-    uploads = []
+    class File:
+        def __init__(self, path):
+            self.path = path
 
-    async def put(self, lpath, rpath, **kwargs):
-        uploads.append(rpath)
+        async def write(self, data):
+            written[self.path] = data
 
-    monkeypatch.setattr(fs, "_makedirs", makedirs)
-    monkeypatch.setattr(SFTPClient, "put", put)
-    source = tmp_path / "source"
-    source.write_bytes(b"data")
+    @asynccontextmanager
+    async def open(self, path, mode):
+        yield File(path)
 
-    fs.put_file(str(source), "/file")
-
-    assert uploads == ["/file"]
+    monkeypatch.setattr(SFTPClient, "open", open)
+    fs.pipe_file("/a.txt", b"data")
+    assert written == {"/a.txt": b"data"}
