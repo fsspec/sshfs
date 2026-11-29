@@ -282,6 +282,14 @@ def test_rm(fs, remote_dir):
     assert not fs.exists(remote_dir + "/dir")
 
 
+@pytest.mark.parametrize("name", ["back\\slash", "new\nline"])
+def test_checksum_escaped_name(fs, plain_remote_dir, name):
+    # GNU md5sum escapes these names in its output
+    (Path(plain_remote_dir) / name).write_bytes(b"data")
+    checksum = fs.checksum(plain_remote_dir + "/" + name)
+    assert checksum == hashlib.md5(b"data").hexdigest()
+
+
 def test_checksum(fs, remote_dir):
     data = b"iterative.ai"
 
@@ -290,14 +298,6 @@ def test_checksum(fs, remote_dir):
 
     checksum = hashlib.md5(data).hexdigest()
     assert fs.checksum(remote_dir + "/a.txt") == checksum
-
-
-@pytest.mark.parametrize("name", ["back\\slash", "new\nline"])
-def test_checksum_escaped_name(fs, plain_remote_dir, name):
-    # GNU md5sum escapes these names in its output
-    (Path(plain_remote_dir) / name).write_bytes(b"data")
-    checksum = fs.checksum(plain_remote_dir + "/" + name)
-    assert checksum == hashlib.md5(b"data").hexdigest()
 
 
 @pytest.mark.parametrize("name", ["-", "-r"])
