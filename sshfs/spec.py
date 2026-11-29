@@ -82,6 +82,12 @@ class SSHFileSystem(AsyncFileSystem):
         SSH connection. The host, username, and port in string URLs are
         ignored; operations use only the path on the connected server.
 
+        The path in a URL is absolute, as in curl's sftp URLs:
+        ``ssh://host/data/file`` is ``/data/file``. A leading ``~`` means the
+        home directory, both in URLs (``ssh://host/~/file``) and in paths
+        (``~/file``). OpenSSH's sftp and scp resolve URL paths against the
+        home directory instead.
+
         File names that aren't valid UTF-8 are returned as str with
         surrogate escapes, the way ``os.listdir`` returns them, and such a
         str names the same file when it is passed back. For a server whose
@@ -146,6 +152,12 @@ class SSHFileSystem(AsyncFileSystem):
         # resolve against the home directory.
         if not stripped and inferred_path.startswith("/"):
             return "/"
+        # "~" as the first element means the home directory, as in curl's
+        # sftp URLs (ssh://host/~/file) and fsspec's local paths (~/file).
+        # Relative paths resolve against it.
+        relative = stripped.removeprefix("/")
+        if relative == "~" or relative.startswith("~/"):
+            return relative[2:].lstrip("/")
         return stripped
 
     @staticmethod

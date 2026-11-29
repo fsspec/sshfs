@@ -611,6 +611,15 @@ def test_strip_protocol():
     assert strip("") == ""
     assert strip("ssh://host") == ""
     assert strip("foo/bar") == "foo/bar"
+    # A leading "~" means the home directory, so it becomes a relative path.
+    assert strip("ssh://host/~/foo/bar") == "foo/bar"
+    assert strip("ssh://host/~") == ""
+    assert strip("~/foo/bar") == "foo/bar"
+    assert strip("~") == ""
+    assert strip("/~/foo/bar") == "foo/bar"
+    # Only a whole "~" element counts.
+    assert strip("~foo/bar") == "~foo/bar"
+    assert strip("foo/~/bar") == "foo/~/bar"
     # Regular absolute paths are unaffected.
     assert strip("/foo/bar") == "/foo/bar"
     assert strip("ssh://host/foo/bar") == "/foo/bar"
@@ -638,6 +647,16 @@ def test_strip_protocol():
 
     # list
     assert strip(["foo/bar/1", "foo/bar/2"]) == ["foo/bar/1", "foo/bar/2"]
+
+
+def test_home_directory_tilde(fs, ssh_server, tmp_path, monkeypatch):
+    # The mock server resolves relative paths against the current directory
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "a.txt").write_bytes(b"data")
+    url = f"ssh://user@{ssh_server.host}:{ssh_server.port}/~/a.txt"
+
+    assert fs.cat_file(url) == b"data"
+    assert fs.cat_file("~/a.txt") == b"data"
 
 
 def test_mkdir(fs, remote_dir):
