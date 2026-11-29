@@ -14,10 +14,13 @@ from types import SimpleNamespace
 import asyncssh
 import fsspec
 import pytest
+from asyncssh import OPEN_REQUEST_SESSION_FAILED, ChannelOpenError
 from asyncssh.sftp import (
     SFTPAttrs,
     SFTPClient,
     SFTPFailure,
+    SFTPFileAlreadyExists,
+    SFTPNoSuchFile,
     SFTPNoSuchPath,
     SFTPOpUnsupported,
 )
@@ -226,7 +229,7 @@ def test_decode_attributes_missing_timestamps(fs):
 
 @pytest.fixture
 def no_posix_rename(monkeypatch):
-    # Force the copy + delete fallback in SSHFileSystem._mv.
+    # A server without the posix-rename extension
     async def posix_rename(*args, **kwargs):
         raise SFTPOpUnsupported("posix_rename is unsupported")
 
@@ -257,7 +260,33 @@ def test_move_posix_rename(fs, remote_dir, monkeypatch):
     assert initial_info == secondary_info
 
 
-def test_move_copy_fallback(fs, remote_dir, no_posix_rename):
+def test_move_sftp_rename_fallback(
+    fs, remote_dir, no_posix_rename, monkeypatch
+):
+    # A server that only allows SFTP refuses shell commands such as cp
+    async def run(*args, **kwargs):
+        raise ChannelOpenError(OPEN_REQUEST_SESSION_FAILED, "Session refused")
+
+    monkeypatch.setattr(type(fs.client), "run", run)
+    fs.pipe_file(remote_dir + "/a.txt", b"data")
+
+    fs.mv(remote_dir + "/a.txt", remote_dir + "/b.txt")
+
+    assert not fs.exists(remote_dir + "/a.txt")
+    assert fs.cat_file(remote_dir + "/b.txt") == b"data"
+
+
+@pytest.fixture(params=[SFTPFailure, SFTPFileAlreadyExists])
+def no_sftp_rename(request, monkeypatch, no_posix_rename):
+    # Plain SFTP rename refuses an existing target, with a generic failure in
+    # SFTP v3 and SFTPFileAlreadyExists in later versions
+    async def rename(*args, **kwargs):
+        raise request.param("target exists")
+
+    monkeypatch.setattr(SFTPClient, "rename", rename)
+
+
+def test_move_copy_fallback(fs, remote_dir, no_sftp_rename):
     fs.pipe_file(remote_dir + "/a.txt", b"data")
 
     fs.mv(remote_dir + "/a.txt", remote_dir + "/b.txt")
@@ -267,7 +296,7 @@ def test_move_copy_fallback(fs, remote_dir, no_posix_rename):
 
 
 def test_move_copy_fallback_failure_keeps_source(
-    fs, remote_dir, no_posix_rename
+    fs, remote_dir, no_sftp_rename
 ):
     fs.pipe_file(remote_dir + "/a.txt", b"data")
 
@@ -275,6 +304,21 @@ def test_move_copy_fallback_failure_keeps_source(
         fs.mv(remote_dir + "/a.txt", remote_dir + "/missing/b.txt")
 
     assert fs.cat_file(remote_dir + "/a.txt") == b"data"
+
+
+def test_move_sftp_rename_error(fs, remote_dir, no_posix_rename, monkeypatch):
+    # Other rename errors reach the caller instead of falling back to the copy
+    async def rename(*args, **kwargs):
+        raise SFTPNoSuchFile("No such file")
+
+    monkeypatch.setattr(SFTPClient, "rename", rename)
+    fs.pipe_file(remote_dir + "/a.txt", b"data")
+
+    with pytest.raises(FileNotFoundError):
+        fs.mv(remote_dir + "/a.txt", remote_dir + "/b.txt")
+
+    assert fs.cat_file(remote_dir + "/a.txt") == b"data"
+    assert not fs.exists(remote_dir + "/b.txt")
 
 
 def test_copy(fs, remote_dir):
