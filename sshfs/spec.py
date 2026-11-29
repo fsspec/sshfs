@@ -7,7 +7,7 @@ from contextlib import AsyncExitStack, suppress
 from datetime import UTC, datetime
 
 import asyncssh
-from asyncssh.sftp import SFTPNoSuchFile, SFTPOpUnsupported
+from asyncssh.sftp import SFTPOpUnsupported
 from fsspec.asyn import (
     AsyncFileSystem,
     FSTimeoutError,
@@ -448,7 +448,7 @@ class SSHFileSystem(AsyncFileSystem):
         try:
             async with self._pool.get() as channel:
                 return await upload(channel)
-        except SFTPNoSuchFile:
+        except asyncssh.SFTPNoSuchFile:
             # "" means the parent is the root or the home directory, which
             # exist, so a missing parent isn't the problem
             if not (parent := self._parent(path)):

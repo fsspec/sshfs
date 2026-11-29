@@ -77,19 +77,6 @@ def fs_hard_queue(ssh_server, user="user"):
     )
 
 
-@pytest.fixture
-def makedirs_calls(monkeypatch):
-    calls = []
-    makedirs = SFTPClient.makedirs
-
-    async def record(self, path, *args, **kwargs):
-        calls.append(path)
-        return await makedirs(self, path, *args, **kwargs)
-
-    monkeypatch.setattr(SFTPClient, "makedirs", record)
-    return calls
-
-
 def strip_keys(info):
     for key in ["name", "time", "mtime", "atime"]:
         info.pop(key, None)
@@ -575,6 +562,19 @@ def test_put_file(fs, remote_dir, file_path, tmp_path):
 
     with fs.open(remote_dir + f"/{file_path}") as stream:
         assert stream.read() == b"data"
+
+
+@pytest.fixture
+def makedirs_calls(monkeypatch):
+    calls = []
+    makedirs = SFTPClient.makedirs
+
+    async def record(self, path, *args, **kwargs):
+        calls.append(path)
+        return await makedirs(self, path, *args, **kwargs)
+
+    monkeypatch.setattr(SFTPClient, "makedirs", record)
+    return calls
 
 
 def test_put_file_existing_directory(
