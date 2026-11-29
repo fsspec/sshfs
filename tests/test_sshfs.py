@@ -419,6 +419,19 @@ def test_makedirs(fs, remote_dir):
     fs.makedirs(remote_dir + "dir/a/b/c/", exist_ok=True)
 
 
+@pytest.mark.parametrize("path", ["", "/"])
+def test_makedirs_home_and_root(fs, path):
+    fs.makedirs(path, exist_ok=True)
+
+
+def test_mapper_top_level_key(fs, tmp_path, monkeypatch):
+    # FSMap creates the parent of every key it writes with makedirs. The
+    # mock server resolves relative paths against the current directory.
+    monkeypatch.chdir(tmp_path)
+    fs.get_mapper("")["a"] = b"data"
+    assert (tmp_path / "a").read_bytes() == b"data"
+
+
 def test_exceptions(fs, remote_dir):
     with pytest.raises(FileNotFoundError):
         with fs.open(remote_dir + "/a.txt"):

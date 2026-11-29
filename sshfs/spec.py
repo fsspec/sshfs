@@ -330,6 +330,10 @@ class SSHFileSystem(AsyncFileSystem):
         self, path, *, exist_ok=False, permissions=511, **kwargs
     ):
         path = self._strip_protocol(path)
+        # The home directory ("") and the root always exist. asyncssh would
+        # send mkdir(""), which the server rejects.
+        if exist_ok and path in ("", "/"):
+            return
         attrs = asyncssh.SFTPAttrs(permissions=permissions)
         async with self._pool.get() as channel:
             await channel.makedirs(path, exist_ok=exist_ok, attrs=attrs)
