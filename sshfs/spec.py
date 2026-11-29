@@ -48,8 +48,8 @@ def _quote(path):
 
 
 def _escape_tilde(path):
-    """Keep a relative path whose first element is a file named "~" from
-    meaning the home directory."""
+    """Keep a relative path whose first element is a file named "~", as in a
+    listing of "", from meaning the home directory."""
     if isinstance(path, str) and (path == "~" or path.startswith("~/")):
         return "./" + path
     return path
@@ -162,12 +162,12 @@ class SSHFileSystem(AsyncFileSystem):
             return "/"
         # "~" as the first element means the home directory, as in curl's
         # sftp URLs (ssh://host/~/file) and fsspec's local paths (~/file).
-        # Relative paths resolve against it.
+        # It becomes ".", which servers resolve to the home directory, so a
+        # "~" element left after it stays a file named "~".
         relative = stripped.removeprefix("/")
         if relative == "~" or relative.startswith("~/"):
-            # Any "~" element left is a file named "~", and stays one when
-            # the path is stripped again
-            return _escape_tilde(relative[2:].lstrip("/"))
+            rest = relative[2:].lstrip("/")
+            return posixpath.join(".", rest) if rest else "."
         return stripped
 
     @staticmethod

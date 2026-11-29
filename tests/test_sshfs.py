@@ -626,17 +626,17 @@ def test_strip_protocol():
     assert strip("") == ""
     assert strip("ssh://host") == ""
     assert strip("foo/bar") == "foo/bar"
-    # A leading "~" means the home directory, so it becomes a relative path.
-    assert strip("ssh://host/~/foo/bar") == "foo/bar"
-    assert strip("ssh://host/~") == ""
-    assert strip("~/foo/bar") == "foo/bar"
-    assert strip("~") == ""
-    assert strip("/~/foo/bar") == "foo/bar"
+    # A leading "~" means the home directory, so it becomes ".".
+    assert strip("ssh://host/~/foo/bar") == "./foo/bar"
+    assert strip("ssh://host/~") == "."
+    assert strip("~/foo/bar") == "./foo/bar"
+    assert strip("~") == "."
+    assert strip("/~/foo/bar") == "./foo/bar"
     # Only a whole "~" element counts.
     assert strip("~foo/bar") == "~foo/bar"
     assert strip("foo/~/bar") == "foo/~/bar"
     # A file named "~" in the home directory keeps its name when stripped
-    # again, so ~/~/foo doesn't become ~/foo and then foo.
+    # again, so ~/~/foo doesn't become ~/foo and then the home's foo.
     assert strip("~/~/foo") == "./~/foo"
     for path in ["~/~/foo", "ssh://host/~/~", "~/foo/~", "./~/foo"]:
         assert strip(strip(path)) == strip(path)
@@ -686,8 +686,12 @@ def test_directory_named_tilde(fs, tmp_path, monkeypatch):
     (tmp_path / "~" / "a.txt").write_bytes(b"inner")
     (tmp_path / "a.txt").write_bytes(b"outer")
 
-    assert sorted(fs.ls("~", detail=False)) == ["./~", "a.txt"]
-    assert sorted(fs.find("~")) == ["./~/a.txt", "a.txt"]
+    assert sorted(fs.ls("~", detail=False)) == ["./a.txt", "./~"]
+    assert sorted(fs.find("~")) == ["./a.txt", "./~/a.txt"]
+    assert sorted(fs.glob("~/*")) == ["./a.txt", "./~"]
+    # Listing "" names the directory "./~" too, so find doesn't recurse
+    # into the home directory through it
+    assert sorted(fs.find("")) == ["./~/a.txt", "a.txt"]
 
     fs.rm("~/~/a.txt")
     assert not (tmp_path / "~" / "a.txt").exists()
