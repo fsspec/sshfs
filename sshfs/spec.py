@@ -7,7 +7,7 @@ from contextlib import AsyncExitStack, suppress
 from datetime import UTC, datetime
 
 import asyncssh
-from asyncssh.sftp import SFTPOpUnsupported
+from asyncssh.sftp import SFTPNoSuchFile, SFTPOpUnsupported
 from fsspec.asyn import (
     AsyncFileSystem,
     FSTimeoutError,
@@ -262,16 +262,16 @@ class SSHFileSystem(AsyncFileSystem):
         **kwargs,
     ):
         rpath = self._strip_protocol(rpath)
-        # "" means the parent is the root or the home directory, which exist
-        if parent := self._parent(rpath):
-            await self._makedirs(parent, exist_ok=True)
-        async with self._pool.get() as channel:
+
+        async def put(channel):
             await channel.put(
                 lpath,
                 rpath,
                 block_size=block_size,
                 progress_handler=as_progress_handler(callback),
             )
+
+        await self._upload(rpath, put)
 
     @wrap_exceptions
     async def _get_file(
@@ -432,14 +432,27 @@ class SSHFileSystem(AsyncFileSystem):
     async def _pipe_file(self, path, data, chunksize=50 * 2**20, **kwargs):
         """Asynchronously writes the given data to a remote file in chunks."""
         path = self._strip_protocol(path)
-        # "" means the parent is the root or the home directory, which exist
-        if parent := self._parent(path):
-            await self._makedirs(parent, exist_ok=True)
 
-        async with self._pool.get() as channel:
+        async def pipe(channel):
             async with channel.open(path, "wb") as f:
                 for i in range(0, len(data), chunksize):
                     chunk = data[i : i + chunksize]
                     await f.write(chunk)
 
+        await self._upload(path, pipe)
         self.invalidate_cache(path)
+
+    async def _upload(self, path, upload):
+        """Run upload(channel), creating the parent directories of path
+        only if it fails because they're missing."""
+        try:
+            async with self._pool.get() as channel:
+                return await upload(channel)
+        except SFTPNoSuchFile:
+            # "" means the parent is the root or the home directory, which
+            # exist, so a missing parent isn't the problem
+            if not (parent := self._parent(path)):
+                raise
+        await self._makedirs(parent, exist_ok=True)
+        async with self._pool.get() as channel:
+            return await upload(channel)

@@ -77,6 +77,19 @@ def fs_hard_queue(ssh_server, user="user"):
     )
 
 
+@pytest.fixture
+def makedirs_calls(monkeypatch):
+    calls = []
+    makedirs = SFTPClient.makedirs
+
+    async def record(self, path, *args, **kwargs):
+        calls.append(path)
+        return await makedirs(self, path, *args, **kwargs)
+
+    monkeypatch.setattr(SFTPClient, "makedirs", record)
+    return calls
+
+
 def strip_keys(info):
     for key in ["name", "time", "mtime", "atime"]:
         info.pop(key, None)
@@ -564,6 +577,20 @@ def test_put_file(fs, remote_dir, file_path, tmp_path):
         assert stream.read() == b"data"
 
 
+def test_put_file_existing_directory(
+    fs, plain_remote_dir, tmp_path, makedirs_calls
+):
+    (tmp_path / "upload.txt").write_bytes(b"data")
+    fs.put_file(str(tmp_path / "upload.txt"), plain_remote_dir + "/a.txt")
+    assert makedirs_calls == []
+
+
+def test_put_file_missing_local_file(fs, plain_remote_dir, tmp_path):
+    with pytest.raises(FileNotFoundError):
+        fs.put_file(str(tmp_path / "missing"), plain_remote_dir + "/dir/a")
+    assert not (Path(plain_remote_dir) / "dir").exists()
+
+
 def test_put_file_relative_path(fs, tmp_path, monkeypatch):
     # The mock server resolves relative paths against the current directory
     monkeypatch.chdir(tmp_path)
@@ -649,6 +676,17 @@ def test_pipe_file(fs, remote_dir):
         assert (
             f.read() == test_data
         ), "The data read from the file does not match the data written."
+
+
+def test_pipe_file_existing_directory(fs, plain_remote_dir, makedirs_calls):
+    fs.pipe_file(plain_remote_dir + "/a.txt", b"data")
+    assert makedirs_calls == []
+
+
+def test_pipe_file_missing_directory(fs, plain_remote_dir, makedirs_calls):
+    fs.pipe_file(plain_remote_dir + "/dir/sub/a.txt", b"data")
+    assert (Path(plain_remote_dir) / "dir/sub/a.txt").read_bytes() == b"data"
+    assert makedirs_calls == [plain_remote_dir + "/dir/sub"]
 
 
 def test_pipe_file_relative_path(fs, tmp_path, monkeypatch):
