@@ -12,7 +12,6 @@ from types import SimpleNamespace
 
 import fsspec
 import pytest
-from asyncssh import SSHClientConnection
 from asyncssh.sftp import SFTPAttrs, SFTPClient, SFTPFailure, SFTPOpUnsupported
 
 from sshfs import SSHFileSystem
@@ -306,13 +305,15 @@ def test_checksum_runs_uname_once(
     )
     (Path(plain_remote_dir) / "a.txt").write_bytes(b"data")
     commands = []
-    run = SSHClientConnection.run
+    # The asyncssh connection class, SSHClientConnection
+    connection = type(fs.client)
+    run = connection.run
 
     async def record(self, command, **kwargs):
         commands.append(command)
         return await run(self, command, **kwargs)
 
-    monkeypatch.setattr(SSHClientConnection, "run", record)
+    monkeypatch.setattr(connection, "run", record)
     path = plain_remote_dir + "/a.txt"
     # Concurrent first calls, then a later one
     with futures.ThreadPoolExecutor() as executor:
