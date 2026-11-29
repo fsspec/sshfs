@@ -1,6 +1,5 @@
 import asyncio
 import posixpath
-import shlex
 import stat
 import weakref
 from contextlib import AsyncExitStack, suppress
@@ -35,11 +34,11 @@ _DEFAULT_MAX_SESSIONS = 10
 
 
 def _quote(path):
-    """Quote a path for a POSIX shell as a command's file argument."""
+    """Quote an encoded path as a shell command's file argument."""
     # Without "./", commands read "-r" as an option and "-" as stdin
-    if path.startswith("-"):
-        path = "./" + path
-    return shlex.quote(path)
+    if path.startswith(b"-"):
+        path = b"./" + path
+    return b"'" + path.replace(b"'", b"'\\''") + b"'"
 
 
 class SSHFileSystem(AsyncFileSystem):
@@ -303,8 +302,7 @@ class SSHFileSystem(AsyncFileSystem):
     async def _cp_file(self, lpath, rpath, **kwargs):
         lpath = self._strip_protocol(lpath)
         rpath = self._strip_protocol(rpath)
-        cmd = f"cp {_quote(lpath)} {_quote(rpath)}"
-        await self._execute_with_paths(cmd)
+        await self._execute_with_paths(b"cp", lpath, rpath)
 
     @wrap_exceptions
     async def _ls(self, path, detail=True, **kwargs):
@@ -394,16 +392,15 @@ class SSHFileSystem(AsyncFileSystem):
         path = self._strip_protocol(path)
         system = await self._get_system()
         if system == "Linux":
-            command = "md5sum"
+            program = b"md5sum"
             part = 0
         elif system == "Darwin":
-            command = "md5"
+            program = b"md5"
             part = -1
         else:
             raise ValueError(f"{system!r} doesn't support checksum operation")
 
-        cmd = f"{command} {_quote(path)}"
-        result = await self._execute_with_paths(cmd)
+        result = await self._execute_with_paths(program, path)
 
         parts = result.stdout.strip().split()
         assert len(parts) >= 1
@@ -429,11 +426,15 @@ class SSHFileSystem(AsyncFileSystem):
 
     execute = sync_wrapper(_execute)
 
-    async def _execute_with_paths(self, command):
-        """Execute a shell command whose arguments are remote paths."""
-        # asyncssh encodes a str command as strict UTF-8, which fails for
-        # names that aren't valid UTF-8 and differs from path_encoding.
-        command = command.encode(self._path_encoding, self._path_errors)
+    async def _execute_with_paths(self, program, *paths):
+        """Run a program with remote paths as its arguments."""
+        # The paths are encoded the same way as for the SFTP client, before
+        # quoting, since some encodings produce quote characters. asyncssh
+        # would encode a str command as strict UTF-8 instead.
+        paths = [
+            p.encode(self._path_encoding, self._path_errors) for p in paths
+        ]
+        command = b" ".join([program, *map(_quote, paths)])
         # The output can include those names, and failing to decode it
         # strictly closes the SSH connection.
         return await self._execute(command, errors="replace")

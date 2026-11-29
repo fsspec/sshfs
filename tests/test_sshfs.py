@@ -370,6 +370,24 @@ def test_checksum_path_encoding(ssh_server, non_utf8_file, user="user"):
     assert fs.checksum(path) == hashlib.md5(b"data").hexdigest()
 
 
+def test_checksum_path_encoding_quoting(
+    ssh_server, tmp_path, monkeypatch, user="user"
+):
+    # HZ encodes "А" as b"~{'!~}", so quoting the path before encoding it
+    # would end the shell argument early and run the rest as a command
+    monkeypatch.chdir(tmp_path)
+    fs = SSHFileSystem(
+        host=ssh_server.host,
+        port=ssh_server.port,
+        username=user,
+        client_keys=[USERS[user]],
+        sftp_client_kwargs={"path_encoding": "hz"},
+    )
+    with pytest.raises(FileNotFoundError):
+        fs.checksum("А;touch injected;#")
+    assert not (tmp_path / "injected").exists()
+
+
 def test_ls(fs, remote_dir, plain_remote_dir):
     fs.mkdir(remote_dir + "dir/")
     files = set()
