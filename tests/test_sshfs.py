@@ -292,6 +292,14 @@ def test_checksum(fs, remote_dir):
     assert fs.checksum(remote_dir + "/a.txt") == checksum
 
 
+@pytest.mark.parametrize("name", ["back\\slash", "new\nline"])
+def test_checksum_escaped_name(fs, plain_remote_dir, name):
+    # GNU md5sum escapes these names in its output
+    (Path(plain_remote_dir) / name).write_bytes(b"data")
+    checksum = fs.checksum(plain_remote_dir + "/" + name)
+    assert checksum == hashlib.md5(b"data").hexdigest()
+
+
 @pytest.mark.parametrize("name", ["-", "-r"])
 def test_checksum_leading_dash(fs, tmp_path, monkeypatch, name):
     # A relative path is the only way to start a name with "-". The mock
