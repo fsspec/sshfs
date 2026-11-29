@@ -266,7 +266,8 @@ class SSHFileSystem(AsyncFileSystem):
 
             # posix_rename is an extension to the SFTP protocol, but plain
             # rename is in the base protocol. Servers refuse it when rpath
-            # already exists, so only that case reaches the copy below.
+            # already exists, which SFTP v3 reports as a generic failure, so
+            # those failures fall back to the copy below.
             with suppress(SFTPFailure, SFTPFileAlreadyExists):
                 return await channel.rename(lpath, rpath)
 

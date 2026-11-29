@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import fsspec
 import pytest
+from asyncssh import OPEN_REQUEST_SESSION_FAILED, ChannelOpenError
 from asyncssh.sftp import (
     SFTPAttrs,
     SFTPClient,
@@ -224,7 +225,7 @@ def test_decode_attributes_missing_timestamps(fs):
 
 @pytest.fixture
 def no_posix_rename(monkeypatch):
-    # Force the copy + delete fallback in SSHFileSystem._mv.
+    # A server without the posix-rename extension
     async def posix_rename(*args, **kwargs):
         raise SFTPOpUnsupported("posix_rename is unsupported")
 
@@ -258,10 +259,11 @@ def test_move_posix_rename(fs, remote_dir, monkeypatch):
 def test_move_sftp_rename_fallback(
     fs, remote_dir, no_posix_rename, monkeypatch
 ):
-    async def cp_file(*args, **kwargs):
-        pytest.fail("mv must use SFTP rename before copying over SSH")
+    # A server that only allows SFTP refuses shell commands such as cp
+    async def run(*args, **kwargs):
+        raise ChannelOpenError(OPEN_REQUEST_SESSION_FAILED, "Session refused")
 
-    monkeypatch.setattr(fs, "_cp_file", cp_file)
+    monkeypatch.setattr(type(fs.client), "run", run)
     fs.pipe_file(remote_dir + "/a.txt", b"data")
 
     fs.mv(remote_dir + "/a.txt", remote_dir + "/b.txt")
