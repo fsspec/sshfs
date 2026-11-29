@@ -254,7 +254,9 @@ class SSHFileSystem(AsyncFileSystem):
         **kwargs,
     ):
         rpath = self._strip_protocol(rpath)
-        await self._makedirs(self._parent(rpath), exist_ok=True)
+        # "" means the parent is the root or the home directory, which exist
+        if parent := self._parent(rpath):
+            await self._makedirs(parent, exist_ok=True)
         async with self._pool.get() as channel:
             await channel.put(
                 lpath,
@@ -422,7 +424,9 @@ class SSHFileSystem(AsyncFileSystem):
     async def _pipe_file(self, path, data, chunksize=50 * 2**20, **kwargs):
         """Asynchronously writes the given data to a remote file in chunks."""
         path = self._strip_protocol(path)
-        await self._makedirs(self._parent(path), exist_ok=True)
+        # "" means the parent is the root or the home directory, which exist
+        if parent := self._parent(path):
+            await self._makedirs(parent, exist_ok=True)
 
         async with self._pool.get() as channel:
             async with channel.open(path, "wb") as f:
