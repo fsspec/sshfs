@@ -600,6 +600,21 @@ def test_root(fs):
     assert fs.info("/")["name"] == "/"
 
 
+def test_home_directory(fs, ssh_server, tmp_path, monkeypatch):
+    # "" is the home directory. The mock server resolves relative paths
+    # against the current directory.
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "a.txt").write_bytes(b"data")
+    url = f"ssh://user@{ssh_server.host}:{ssh_server.port}"
+
+    assert fs.ls("", detail=False) == ["a.txt"]
+    assert fs.ls(url, detail=False) == ["a.txt"]
+    assert fs.find("") == ["a.txt"]
+    details = fs.info("")
+    assert details["type"] == "directory"
+    assert details["name"] == ""
+
+
 def test_strip_protocol():
     strip = SSHFileSystem._strip_protocol
     # An explicit absolute root is preserved so walk("/") lists from the root.
