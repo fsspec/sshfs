@@ -313,8 +313,13 @@ def test_checksum_runs_uname_once(
         return await run(self, command, **kwargs)
 
     monkeypatch.setattr(SSHClientConnection, "run", record)
-    for _ in range(3):
-        fs.checksum(plain_remote_dir + "/a.txt")
+    path = plain_remote_dir + "/a.txt"
+    # Concurrent first calls, then a later one
+    with futures.ThreadPoolExecutor() as executor:
+        calls = [executor.submit(fs.checksum, path) for _ in range(3)]
+    for call in calls:
+        call.result()
+    fs.checksum(path)
 
     assert commands.count("uname") == 1
 
