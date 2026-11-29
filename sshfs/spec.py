@@ -97,6 +97,7 @@ class SSHFileSystem(AsyncFileSystem):
 
         self._stack = AsyncExitStack()
         self.active_executors = 0
+        self._system = None
         self._client, self._pool = self.connect(
             host,
             pool_type,
@@ -401,8 +402,11 @@ class SSHFileSystem(AsyncFileSystem):
 
     @wrap_exceptions
     async def _get_system(self):
-        result = await self._execute("uname")
-        return result.stdout.strip()
+        # The server's OS can't change while the filesystem is connected
+        if self._system is None:
+            result = await self._execute("uname")
+            self._system = result.stdout.strip()
+        return self._system
 
     checksum = sync_wrapper(_checksum)
     get_system = sync_wrapper(_get_system)

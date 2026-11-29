@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import fsspec
 import pytest
+from asyncssh import SSHClientConnection
 from asyncssh.sftp import SFTPAttrs, SFTPClient, SFTPFailure, SFTPOpUnsupported
 
 from sshfs import SSHFileSystem
@@ -290,6 +291,32 @@ def test_checksum(fs, remote_dir):
 
     checksum = hashlib.md5(data).hexdigest()
     assert fs.checksum(remote_dir + "/a.txt") == checksum
+
+
+def test_checksum_runs_uname_once(
+    ssh_server, plain_remote_dir, monkeypatch, user="user"
+):
+    # A new instance, which hasn't run uname yet
+    fs = SSHFileSystem(
+        host=ssh_server.host,
+        port=ssh_server.port,
+        username=user,
+        client_keys=[USERS[user]],
+        skip_instance_cache=True,
+    )
+    (Path(plain_remote_dir) / "a.txt").write_bytes(b"data")
+    commands = []
+    run = SSHClientConnection.run
+
+    async def record(self, command, **kwargs):
+        commands.append(command)
+        return await run(self, command, **kwargs)
+
+    monkeypatch.setattr(SSHClientConnection, "run", record)
+    for _ in range(3):
+        fs.checksum(plain_remote_dir + "/a.txt")
+
+    assert commands.count("uname") == 1
 
 
 @pytest.mark.parametrize("name", ["-", "-r"])
