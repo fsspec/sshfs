@@ -69,7 +69,7 @@ class SSHFileSystem(AsyncFileSystem):
         sftp_client_kwargs: dict | None
             Options passed to `SSHClientConnection.start_sftp_client`
             (e.g. env, send_env, path_encoding, path_errors,
-            sftp_version).
+            sftp_version). path_errors defaults to "surrogateescape".
 
         Notes
         -----
@@ -77,10 +77,15 @@ class SSHFileSystem(AsyncFileSystem):
         SSH connection. The host, username, and port in string URLs are
         ignored; operations use only the path on the connected server.
 
+        File names that aren't valid UTF-8 are returned as str with
+        surrogate escapes, the way ``os.listdir`` returns them, and such a
+        str names the same file when it is passed back. For a server whose
+        names use another encoding, set ``path_encoding``.
+
         Bytes paths (and path-likes whose ``__fspath__`` returns bytes) are sent
         to the server unchanged: protocol prefixes are not stripped and trailing
         slashes are kept. With ``sftp_client_kwargs={"path_encoding": None}``,
-        paths must be bytes.
+        paths must be bytes, and only some methods support them.
         """
 
         super().__init__(self, **kwargs)
@@ -93,7 +98,15 @@ class SSHFileSystem(AsyncFileSystem):
             )
         _client_args = kwargs.copy()
         _client_args.setdefault("known_hosts", None)
-        sftp_client_kwargs = sftp_client_kwargs or {}
+        sftp_client_kwargs = {
+            "path_errors": "surrogateescape",
+            **(sftp_client_kwargs or {}),
+        }
+        # Shell commands encode paths the same way as the SFTP client
+        self._path_encoding = (
+            sftp_client_kwargs.get("path_encoding") or "utf-8"
+        )
+        self._path_errors = sftp_client_kwargs["path_errors"]
 
         self._stack = AsyncExitStack()
         self.active_executors = 0
@@ -291,7 +304,7 @@ class SSHFileSystem(AsyncFileSystem):
         lpath = self._strip_protocol(lpath)
         rpath = self._strip_protocol(rpath)
         cmd = f"cp {_quote(lpath)} {_quote(rpath)}"
-        await self._execute(cmd)
+        await self._execute_with_paths(cmd)
 
     @wrap_exceptions
     async def _ls(self, path, detail=True, **kwargs):
@@ -390,7 +403,7 @@ class SSHFileSystem(AsyncFileSystem):
             raise ValueError(f"{system!r} doesn't support checksum operation")
 
         cmd = f"{command} {_quote(path)}"
-        result = await self._execute(cmd)
+        result = await self._execute_with_paths(cmd)
 
         parts = result.stdout.strip().split()
         assert len(parts) >= 1
@@ -415,6 +428,15 @@ class SSHFileSystem(AsyncFileSystem):
             return await self.client.run(*args, **kwargs)
 
     execute = sync_wrapper(_execute)
+
+    async def _execute_with_paths(self, command):
+        """Execute a shell command whose arguments are remote paths."""
+        # asyncssh encodes a str command as strict UTF-8, which fails for
+        # names that aren't valid UTF-8 and differs from path_encoding.
+        command = command.encode(self._path_encoding, self._path_errors)
+        # The output can include those names, and failing to decode it
+        # strictly closes the SSH connection.
+        return await self._execute(command, errors="replace")
 
     def _open(self, path, *args, **kwargs):
         path = self._strip_protocol(path)
