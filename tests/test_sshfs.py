@@ -2,6 +2,7 @@ import hashlib
 import os
 import posixpath
 import secrets
+import shutil
 import warnings
 from concurrent import futures
 from contextlib import asynccontextmanager
@@ -392,9 +393,22 @@ def test_checksum_runs_uname_once(
         asyncssh.ProcessError(
             None, "uname", None, 127, None, 127, "", "uname: not found"
         ),
+        # wrap_exceptions turns this message into FileNotFoundError
+        asyncssh.ProcessError(
+            None,
+            "uname",
+            None,
+            127,
+            None,
+            127,
+            "",
+            "uname: No such file or directory",
+        ),
     ],
-    ids=["refused", "fails"],
+    ids=["refused", "fails", "missing"],
 )
+# The fallback runs md5sum on the machine that runs the mock server
+@pytest.mark.skipif(not shutil.which("md5sum"), reason="needs md5sum")
 def test_checksum_without_uname(
     ssh_server, plain_remote_dir, monkeypatch, error, user="user"
 ):

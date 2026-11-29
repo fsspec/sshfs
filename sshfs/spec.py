@@ -405,10 +405,15 @@ class SSHFileSystem(AsyncFileSystem):
         path = self._strip_protocol(path)
         try:
             system = await self._get_system()
-        except (asyncssh.ChannelOpenError, asyncssh.ProcessError):
+        except (
+            asyncssh.ChannelOpenError,
+            asyncssh.ProcessError,
+            FileNotFoundError,
+        ):
             # Servers that allow only some commands can refuse uname and
-            # still run md5sum. The failure isn't cached, because it can be
-            # temporary.
+            # still run md5sum. wrap_exceptions turns a ProcessError that ends
+            # in "No such file or directory" into FileNotFoundError. The
+            # failure isn't cached, because it can be temporary.
             system = "Linux"
         if system == "Linux":
             program = b"md5sum"
