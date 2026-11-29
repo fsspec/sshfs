@@ -254,6 +254,15 @@ def test_copy(fs, remote_dir):
     assert strip_keys(initial_info) == strip_keys(secondary_info)
 
 
+def test_cp_file_leading_dash(fs, tmp_path, monkeypatch):
+    # A relative path is the only way to start a name with "-". The mock
+    # server resolves it against the current directory.
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "-r").write_bytes(b"data")
+    fs.cp_file("-r", "-r-copy")
+    assert (tmp_path / "-r-copy").read_bytes() == b"data"
+
+
 def test_rm(fs, remote_dir):
     fs.touch(remote_dir + "/a.txt")
     fs.rm(remote_dir + "/a.txt")
@@ -282,16 +291,16 @@ def test_checksum(fs, remote_dir):
     assert fs.checksum(remote_dir + "/a.txt") == checksum
 
 
-def test_shell_commands_with_leading_dash(fs, tmp_path, monkeypatch):
+@pytest.mark.parametrize("name", ["-", "-r"])
+def test_checksum_leading_dash(fs, tmp_path, monkeypatch, name):
     # A relative path is the only way to start a name with "-". The mock
     # server resolves it against the current directory.
     monkeypatch.chdir(tmp_path)
-    (tmp_path / "-r").write_bytes(b"data")
-
-    fs.cp_file("-r", "-r-copy")
-
-    assert (tmp_path / "-r-copy").read_bytes() == b"data"
-    assert fs.checksum("-r") == hashlib.md5(b"data").hexdigest()
+    (tmp_path / name).write_bytes(b"data")
+    # md5sum and md5 read stdin when they get "-" or no file, and the
+    # command's stdin is never closed, so a regression hangs without timeout
+    checksum = fs.checksum(name, timeout=10)
+    assert checksum == hashlib.md5(b"data").hexdigest()
 
 
 def test_ls(fs, remote_dir, plain_remote_dir):

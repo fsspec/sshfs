@@ -34,6 +34,14 @@ _SHELL_CHANNELS = 2
 _DEFAULT_MAX_SESSIONS = 10
 
 
+def _quote(path):
+    """Quote a path for a POSIX shell as a command's file argument."""
+    # Without "./", commands read "-r" as an option and "-" as stdin
+    if path.startswith("-"):
+        path = "./" + path
+    return shlex.quote(path)
+
+
 class SSHFileSystem(AsyncFileSystem):
     def __init__(
         self,
@@ -280,7 +288,7 @@ class SSHFileSystem(AsyncFileSystem):
     async def _cp_file(self, lpath, rpath, **kwargs):
         lpath = self._strip_protocol(lpath)
         rpath = self._strip_protocol(rpath)
-        cmd = f"cp -- {shlex.quote(lpath)} {shlex.quote(rpath)}"
+        cmd = f"cp {_quote(lpath)} {_quote(rpath)}"
         await self._execute(cmd)
 
     @wrap_exceptions
@@ -379,7 +387,7 @@ class SSHFileSystem(AsyncFileSystem):
         else:
             raise ValueError(f"{system!r} doesn't support checksum operation")
 
-        cmd = f"{command} -- {shlex.quote(path)}"
+        cmd = f"{command} {_quote(path)}"
         result = await self._execute(cmd)
 
         parts = result.stdout.strip().split()
