@@ -331,6 +331,23 @@ def test_rm(fs, remote_dir):
     assert not fs.exists(remote_dir + "/dir")
 
 
+def test_rmdir_removes_directory(fs, remote_dir):
+    path = remote_dir + "/empty"
+    fs.mkdir(path)
+    assert fs.isdir(path)
+
+    fs.rmdir(path)
+    assert not fs.exists(path)
+
+    with pytest.raises(FileNotFoundError):
+        fs.rmdir(path)
+
+    fs.makedirs(path + "/child")
+    fs.touch(path + "/child/file")
+    fs.rmdir(path, recursive=True)
+    assert not fs.exists(path)
+
+
 @pytest.mark.parametrize("name", ["back\\slash", "new\nline"])
 def test_checksum_escaped_name(fs, plain_remote_dir, name):
     # GNU md5sum escapes these names in its output
