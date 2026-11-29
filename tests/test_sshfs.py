@@ -12,7 +12,13 @@ from types import SimpleNamespace
 
 import fsspec
 import pytest
-from asyncssh.sftp import SFTPAttrs, SFTPClient, SFTPFailure, SFTPOpUnsupported
+from asyncssh.sftp import (
+    SFTPAttrs,
+    SFTPClient,
+    SFTPFailure,
+    SFTPNoSuchPath,
+    SFTPOpUnsupported,
+)
 
 from sshfs import SSHFileSystem
 from sshfs.file import SSHFile
@@ -687,6 +693,23 @@ def test_pipe_file_missing_directory(fs, plain_remote_dir, makedirs_calls):
     fs.pipe_file(plain_remote_dir + "/dir/sub/a.txt", b"data")
     assert (Path(plain_remote_dir) / "dir/sub/a.txt").read_bytes() == b"data"
     assert makedirs_calls == [plain_remote_dir + "/dir/sub"]
+
+
+def test_pipe_file_missing_path_error(
+    fs, plain_remote_dir, makedirs_calls, monkeypatch
+):
+    # With SFTP v4 and later, servers can report a missing parent as
+    # SFTPNoSuchPath, which the mock server doesn't send
+    open_file = SFTPClient.open
+
+    def open(self, path, *args, **kwargs):
+        if not makedirs_calls:
+            raise SFTPNoSuchPath("No such path")
+        return open_file(self, path, *args, **kwargs)
+
+    monkeypatch.setattr(SFTPClient, "open", open)
+    fs.pipe_file(plain_remote_dir + "/dir/a.txt", b"data")
+    assert (Path(plain_remote_dir) / "dir/a.txt").read_bytes() == b"data"
 
 
 def test_pipe_file_relative_path(fs, tmp_path, monkeypatch):

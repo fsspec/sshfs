@@ -448,9 +448,10 @@ class SSHFileSystem(AsyncFileSystem):
         try:
             async with self._pool.get() as channel:
                 return await upload(channel)
-        except asyncssh.SFTPNoSuchFile:
-            # "" means the parent is the root or the home directory, which
-            # exist, so a missing parent isn't the problem
+        except (asyncssh.SFTPNoSuchFile, asyncssh.SFTPNoSuchPath):
+            # Servers report a missing parent as either, depending on the
+            # SFTP version. "" means the parent is the root or the home
+            # directory, which exist, so a missing parent isn't the problem.
             if not (parent := self._parent(path)):
                 raise
         await self._makedirs(parent, exist_ok=True)
