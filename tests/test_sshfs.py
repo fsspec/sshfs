@@ -77,6 +77,19 @@ def fs_hard_queue(ssh_server, user="user"):
     )
 
 
+@pytest.fixture
+def non_utf8_file(tmp_path):
+    # The mock server encodes SFTP names as strict UTF-8, so only the methods
+    # that run shell commands can be tested with names that aren't valid UTF-8
+    path = os.fsencode(tmp_path) + b"/name-\xff"
+    try:
+        with open(path, "wb") as file:
+            file.write(b"data")
+    except OSError:
+        pytest.skip("the filesystem rejects names that aren't valid UTF-8")
+    return os.fsdecode(path)
+
+
 def strip_keys(info):
     for key in ["name", "time", "mtime", "atime"]:
         info.pop(key, None)
@@ -130,11 +143,25 @@ def test_sftp_client_kwargs(ssh_server, tmp_path, user="user"):
         client_keys=[USERS[user]],
         sftp_client_kwargs={"sftp_version": 3},
     )
-    assert fs._pool.sftp_client_kwargs == {"sftp_version": 3}
+    assert fs._pool.sftp_client_kwargs == {
+        "path_errors": "surrogateescape",
+        "sftp_version": 3,
+    }
 
     file = posixpath.join(tmp_path, "sftp_client_kwargs_probe")
     fs.touch(file)
     assert fs.exists(file)
+
+
+def test_sftp_client_kwargs_path_errors(ssh_server, user="user"):
+    fs = SSHFileSystem(
+        host=ssh_server.host,
+        port=ssh_server.port,
+        username=user,
+        client_keys=[USERS[user]],
+        sftp_client_kwargs={"path_errors": "strict"},
+    )
+    assert fs._pool.sftp_client_kwargs == {"path_errors": "strict"}
 
 
 def test_sftp_client_kwargs_path_encoding(ssh_server, tmp_path, user="user"):
@@ -264,6 +291,20 @@ def test_cp_file_leading_dash(fs, tmp_path, monkeypatch):
     assert (tmp_path / "-r-copy").read_bytes() == b"data"
 
 
+def test_cp_file_non_utf8_name(fs, non_utf8_file):
+    fs.cp_file(non_utf8_file, non_utf8_file + "-copy")
+    with open(non_utf8_file + "-copy", "rb") as file:
+        assert file.read() == b"data"
+
+
+def test_cp_file_missing_non_utf8_name(fs, tmp_path):
+    path = str(tmp_path) + "/missing-\udcff"
+    with pytest.raises(FileNotFoundError):
+        fs.cp_file(path, path + "-copy")
+    # The error output must not close the connection
+    assert fs.ls(str(tmp_path)) == []
+
+
 def test_rm(fs, remote_dir):
     fs.touch(remote_dir + "/a.txt")
     fs.rm(remote_dir + "/a.txt")
@@ -302,6 +343,49 @@ def test_checksum_leading_dash(fs, tmp_path, monkeypatch, name):
     # command's stdin is never closed, so a regression hangs without timeout
     checksum = fs.checksum(name, timeout=10)
     assert checksum == hashlib.md5(b"data").hexdigest()
+
+
+def test_checksum_non_utf8_name(fs, non_utf8_file):
+    checksum = hashlib.md5(b"data").hexdigest()
+    assert fs.checksum(non_utf8_file) == checksum
+
+
+def test_checksum_missing_non_utf8_name(fs, tmp_path):
+    with pytest.raises(FileNotFoundError):
+        fs.checksum(str(tmp_path) + "/missing-\udcff")
+    # The error output must not close the connection
+    assert fs.ls(str(tmp_path)) == []
+
+
+def test_checksum_path_encoding(ssh_server, non_utf8_file, user="user"):
+    fs = SSHFileSystem(
+        host=ssh_server.host,
+        port=ssh_server.port,
+        username=user,
+        client_keys=[USERS[user]],
+        sftp_client_kwargs={"path_encoding": "latin-1"},
+    )
+    # Latin-1 decodes the file name b"name-\xff" as "name-ÿ"
+    path = os.fsencode(non_utf8_file).decode("latin-1")
+    assert fs.checksum(path) == hashlib.md5(b"data").hexdigest()
+
+
+def test_checksum_path_encoding_quoting(
+    ssh_server, tmp_path, monkeypatch, user="user"
+):
+    # HZ encodes "А" as b"~{'!~}", so quoting the path before encoding it
+    # would end the shell argument early and run the rest as a command
+    monkeypatch.chdir(tmp_path)
+    fs = SSHFileSystem(
+        host=ssh_server.host,
+        port=ssh_server.port,
+        username=user,
+        client_keys=[USERS[user]],
+        sftp_client_kwargs={"path_encoding": "hz"},
+    )
+    with pytest.raises(FileNotFoundError):
+        fs.checksum("А;touch injected;#")
+    assert not (tmp_path / "injected").exists()
 
 
 def test_ls(fs, remote_dir, plain_remote_dir):
