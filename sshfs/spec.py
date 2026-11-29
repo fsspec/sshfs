@@ -92,9 +92,10 @@ class SSHFileSystem(AsyncFileSystem):
 
         The path in a URL is absolute, as in curl's sftp URLs:
         ``ssh://host/data/file`` is ``/data/file``. A leading ``~`` means the
-        home directory, both in URLs (``ssh://host/~/file``) and in paths
-        (``~/file``). OpenSSH's sftp and scp resolve URL paths against the
-        home directory instead.
+        home directory, both in URLs (``ssh://host/~/file``) and in relative
+        paths (``~/file``), while ``/~/file`` is a file in a directory named
+        ``~`` at the root. OpenSSH's sftp and scp resolve URL paths against
+        the home directory instead.
 
         File names that aren't valid UTF-8 are returned as str with
         surrogate escapes, the way ``os.listdir`` returns them, and such a
@@ -163,8 +164,12 @@ class SSHFileSystem(AsyncFileSystem):
         # "~" as the first element means the home directory, as in curl's
         # sftp URLs (ssh://host/~/file) and fsspec's local paths (~/file).
         # It becomes ".", which servers resolve to the home directory, so a
-        # "~" element left after it stays a file named "~".
-        relative = stripped.removeprefix("/")
+        # "~" element left after it stays a file named "~". A plain /~ path
+        # is a file named "~" at the root: only a URL's path starts with "/"
+        # before the "~".
+        relative = (
+            stripped.removeprefix("/") if inferred_path != path else stripped
+        )
         if relative == "~" or relative.startswith("~/"):
             rest = relative[2:].lstrip("/")
             return posixpath.join(".", rest) if rest else "."
@@ -386,9 +391,9 @@ class SSHFileSystem(AsyncFileSystem):
         self, path, *, exist_ok=False, permissions=511, **kwargs
     ):
         path = self._strip_protocol(path)
-        # The home directory ("") and the root always exist. asyncssh would
-        # send mkdir(""), which the server rejects.
-        if exist_ok and path in ("", "/"):
+        # The home directory ("" or ".") and the root always exist. asyncssh
+        # would send mkdir(""), which the server rejects.
+        if exist_ok and path in ("", ".", "/"):
             return
         attrs = asyncssh.SFTPAttrs(permissions=permissions)
         async with self._pool.get() as channel:
@@ -541,9 +546,9 @@ class SSHFileSystem(AsyncFileSystem):
                 return await upload(channel)
         except (asyncssh.SFTPNoSuchFile, asyncssh.SFTPNoSuchPath):
             # Servers report a missing parent as either, depending on the
-            # SFTP version. "" means the parent is the root or the home
+            # SFTP version. "" and "." mean the parent is the root or the home
             # directory, which exist, so a missing parent isn't the problem.
-            if not (parent := self._parent(path)):
+            if (parent := self._parent(path)) in ("", "."):
                 raise
         await self._makedirs(parent, exist_ok=True)
         async with self._pool.get() as channel:

@@ -631,14 +631,16 @@ def test_strip_protocol():
     assert strip("ssh://host/~") == "."
     assert strip("~/foo/bar") == "./foo/bar"
     assert strip("~") == "."
-    assert strip("/~/foo/bar") == "./foo/bar"
+    # A plain absolute path keeps a "~" at the root, such as one from ls("/")
+    assert strip("/~") == "/~"
+    assert strip("/~/foo/bar") == "/~/foo/bar"
     # Only a whole "~" element counts.
     assert strip("~foo/bar") == "~foo/bar"
     assert strip("foo/~/bar") == "foo/~/bar"
     # A file named "~" in the home directory keeps its name when stripped
     # again, so ~/~/foo doesn't become ~/foo and then the home's foo.
     assert strip("~/~/foo") == "./~/foo"
-    for path in ["~/~/foo", "ssh://host/~/~", "~/foo/~", "./~/foo"]:
+    for path in ["~/~/foo", "ssh://host/~/~", "~/foo/~", "./~/foo", "/~/foo"]:
         assert strip(strip(path)) == strip(path)
     # Regular absolute paths are unaffected.
     assert strip("/foo/bar") == "/foo/bar"
@@ -696,6 +698,28 @@ def test_directory_named_tilde(fs, tmp_path, monkeypatch):
     fs.rm("~/~/a.txt")
     assert not (tmp_path / "~" / "a.txt").exists()
     assert (tmp_path / "a.txt").read_bytes() == b"outer"
+
+
+@pytest.mark.parametrize("path", ["~", "~/"])
+def test_makedirs_tilde(fs, path, makedirs_calls):
+    fs.makedirs(path, exist_ok=True)
+    assert makedirs_calls == []
+
+
+def test_put_file_tilde_missing_error(
+    fs, tmp_path, monkeypatch, makedirs_calls
+):
+    # A missing file in the home directory isn't a missing parent: the
+    # error is raised without creating "." and retrying
+    async def put(self, *args, **kwargs):
+        raise SFTPNoSuchFile("No such file")
+
+    monkeypatch.setattr(SFTPClient, "put", put)
+    (tmp_path / "upload.txt").write_bytes(b"data")
+
+    with pytest.raises(FileNotFoundError):
+        fs.put_file(str(tmp_path / "upload.txt"), "~/a.txt")
+    assert makedirs_calls == []
 
 
 def test_mkdir(fs, remote_dir):
