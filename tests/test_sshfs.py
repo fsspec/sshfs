@@ -333,6 +333,39 @@ def test_checksum(fs, remote_dir):
     assert fs.checksum(remote_dir + "/a.txt") == checksum
 
 
+def test_checksum_runs_uname_once(
+    ssh_server, plain_remote_dir, monkeypatch, user="user"
+):
+    # A new instance, which hasn't run uname yet
+    fs = SSHFileSystem(
+        host=ssh_server.host,
+        port=ssh_server.port,
+        username=user,
+        client_keys=[USERS[user]],
+        skip_instance_cache=True,
+    )
+    (Path(plain_remote_dir) / "a.txt").write_bytes(b"data")
+    commands = []
+    # The asyncssh connection class, SSHClientConnection
+    connection = type(fs.client)
+    run = connection.run
+
+    async def record(self, command, **kwargs):
+        commands.append(command)
+        return await run(self, command, **kwargs)
+
+    monkeypatch.setattr(connection, "run", record)
+    path = plain_remote_dir + "/a.txt"
+    # Concurrent first calls, then a later one
+    with futures.ThreadPoolExecutor() as executor:
+        calls = [executor.submit(fs.checksum, path) for _ in range(3)]
+    for call in calls:
+        call.result()
+    fs.checksum(path)
+
+    assert commands.count("uname") == 1
+
+
 @pytest.mark.parametrize("name", ["-", "-r"])
 def test_checksum_leading_dash(fs, tmp_path, monkeypatch, name):
     # A relative path is the only way to start a name with "-". The mock

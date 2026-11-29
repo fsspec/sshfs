@@ -109,6 +109,7 @@ class SSHFileSystem(AsyncFileSystem):
 
         self._stack = AsyncExitStack()
         self.active_executors = 0
+        self._system = None
         self._client, self._pool = self.connect(
             host,
             pool_type,
@@ -158,6 +159,7 @@ class SSHFileSystem(AsyncFileSystem):
         sftp_client_kwargs,
     ):
         self._client_lock = asyncio.Semaphore(_SHELL_CHANNELS)
+        self._system_lock = asyncio.Lock()
 
         _raw_client = asyncssh.connect(host, **connect_args)
         client = await self._stack.enter_async_context(_raw_client)
@@ -411,8 +413,13 @@ class SSHFileSystem(AsyncFileSystem):
 
     @wrap_exceptions
     async def _get_system(self):
-        result = await self._execute("uname")
-        return result.stdout.strip()
+        # The server's OS can't change while the filesystem is connected.
+        # The lock makes concurrent first calls wait for one uname.
+        async with self._system_lock:
+            if self._system is None:
+                result = await self._execute("uname")
+                self._system = result.stdout.strip()
+        return self._system
 
     checksum = sync_wrapper(_checksum)
     get_system = sync_wrapper(_get_system)
