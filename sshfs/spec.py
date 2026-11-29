@@ -137,11 +137,10 @@ class SSHFileSystem(AsyncFileSystem):
     @classmethod
     def _parent(cls, path):
         path = cls._strip_protocol(path)
-        if isinstance(path, bytes):
-            # The same result as fsspec's _parent gives for the str path,
-            # whose trailing slashes _strip_protocol removes
-            return path.rstrip(b"/").rpartition(b"/")[0]
-        return super()._parent(path)
+        # The same parents as fsspec's _parent gives. _strip_protocol keeps
+        # trailing slashes in bytes paths, so they are removed here.
+        sep = b"/" if isinstance(path, bytes) else "/"
+        return path.rstrip(sep).rpartition(sep)[0]
 
     @wrap_exceptions
     async def _connect(
@@ -296,7 +295,7 @@ class SSHFileSystem(AsyncFileSystem):
     async def _cp_file(self, lpath, rpath, **kwargs):
         lpath = self._strip_protocol(lpath)
         rpath = self._strip_protocol(rpath)
-        await self._execute_with_paths(b"cp %s %s", lpath, rpath)
+        await self._execute_with_paths(b"cp", lpath, rpath)
 
     @wrap_exceptions
     async def _ls(self, path, detail=True, **kwargs):
@@ -386,15 +385,15 @@ class SSHFileSystem(AsyncFileSystem):
         path = self._strip_protocol(path)
         system = await self._get_system()
         if system == "Linux":
-            command = b"md5sum %s"
+            program = b"md5sum"
             part = 0
         elif system == "Darwin":
-            command = b"md5 %s"
+            program = b"md5"
             part = -1
         else:
             raise ValueError(f"{system!r} doesn't support checksum operation")
 
-        result = await self._execute_with_paths(command, path)
+        result = await self._execute_with_paths(program, path)
 
         parts = result.stdout.strip().split()
         assert len(parts) >= 1
@@ -420,11 +419,11 @@ class SSHFileSystem(AsyncFileSystem):
 
     execute = sync_wrapper(_execute)
 
-    async def _execute_with_paths(self, command, *paths):
-        """Execute a shell command with str or bytes paths quoted into it."""
+    async def _execute_with_paths(self, program, *paths):
+        """Run a program with str or bytes paths as its arguments."""
         # asyncssh sends a bytes command as is, so paths that aren't valid
         # UTF-8 reach the shell unchanged.
-        command %= tuple(map(_quote, paths))
+        command = b" ".join((program, *map(_quote, paths)))
         # Output can include those paths, and failing to decode it strictly
         # closes the SSH connection.
         return await self._execute(command, errors="replace")

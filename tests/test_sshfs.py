@@ -93,6 +93,19 @@ def fs_bytes(ssh_server):
     )
 
 
+@pytest.fixture
+def non_utf8_file(tmp_path):
+    # mock-ssh-server decodes SFTP paths as UTF-8, so only the methods that
+    # run shell commands can be tested with a name that isn't valid UTF-8
+    path = os.fsencode(tmp_path) + b"/name-\xff"
+    try:
+        with open(path, "wb") as file:
+            file.write(b"data")
+    except OSError:
+        pytest.skip("the filesystem rejects names that aren't valid UTF-8")
+    return path
+
+
 def strip_keys(info):
     for key in ["name", "time", "mtime", "atime"]:
         info.pop(key, None)
@@ -153,142 +166,16 @@ def test_sftp_client_kwargs(ssh_server, tmp_path, user="user"):
     assert fs.exists(file)
 
 
-def test_sftp_client_kwargs_path_encoding(ssh_server, tmp_path, user="user"):
+def test_sftp_client_kwargs_path_encoding(fs_bytes, tmp_path):
     # path_encoding=None makes asyncssh deliver remote paths as raw
     # bytes instead of str, for servers with non-UTF-8 file names (#39).
-    fs = SSHFileSystem(
-        host=ssh_server.host,
-        port=ssh_server.port,
-        username=user,
-        client_keys=[USERS[user]],
-        sftp_client_kwargs={"path_encoding": None},
-    )
-
     directory = tmp_path / "path_encoding_probe"
     directory.mkdir()
     (directory / "data.txt").write_bytes(b"data")
 
     encoded = str(directory).encode()
-    assert fs.ls(encoded, detail=False) == [encoded + b"/data.txt"]
-    assert fs.cat_file(encoded + b"/data.txt") == b"data"
-
-
-def test_bytes_metadata_and_remove(fs_bytes, tmp_path):
-    directory = tmp_path / "byte-paths"
-    directory.mkdir()
-    file = directory / "data.txt"
-    file.write_bytes(b"data")
-    path = os.fsencode(file)
-    parent = os.fsencode(directory)
-    assert fs_bytes.info(path)["name"] == path
-    assert fs_bytes.info(parent + b"/")["name"] == parent + b"/"
-    assert fs_bytes.exists(path) and fs_bytes.isfile(path)
-    assert fs_bytes.isdir(parent) and fs_bytes.size(path) == 4
-    assert fs_bytes.modified(path).tzinfo == UTC
-    fs_bytes.rm(path)
-    assert not file.exists()
-    fs_bytes.rm(parent, recursive=True)
-    assert not directory.exists()
-
-
-@pytest.mark.parametrize(
-    "path, parent",
-    [
-        ("ssh://host/a/b", "/a"),
-        ("/a", ""),
-        ("/", ""),
-        ("a/b", "a"),
-        ("a", ""),
-        (b"/a/b/", b"/a"),
-        (b"/a", b""),
-        (b"/", b""),
-        (b"a/b", b"a"),
-        (b"a", b""),
-    ],
-)
-def test_parent(path, parent):
-    # Bytes paths get the same parents as str paths
-    assert SSHFileSystem._parent(path) == parent
-
-
-@pytest.mark.parametrize("operation", ["copy", "checksum"])
-def test_bytes_shell_error_with_non_utf8_name(fs_bytes, tmp_path, operation):
-    path = os.fsencode(tmp_path) + b"/missing-\xff"
-    with pytest.raises(FileNotFoundError):
-        if operation == "copy":
-            fs_bytes.cp_file(path, path + b"-copy")
-        else:
-            fs_bytes.checksum(path)
-    # The error must not close the connection
-    assert fs_bytes.ls(os.fsencode(tmp_path)) == []
-
-
-def test_bytes_shell_commands_with_non_utf8_name(fs_bytes, tmp_path):
-    # mock-ssh-server decodes SFTP paths as UTF-8, so only the methods that
-    # run shell commands can be tested with a name that isn't valid UTF-8
-    path = os.fsencode(tmp_path) + b"/name-\xff"
-    try:
-        with open(path, "wb") as file:
-            file.write(b"data")
-    except OSError:
-        pytest.skip("the filesystem rejects names that aren't valid UTF-8")
-    assert fs_bytes.checksum(path) == hashlib.md5(b"data").hexdigest()
-    fs_bytes.cp_file(path, path + b"-copy")
-    with open(path + b"-copy", "rb") as file:
-        assert file.read() == b"data"
-
-
-def test_bytes_upload_and_download(fs_bytes, tmp_path):
-    source = tmp_path / "local-source"
-    source.write_bytes(b"data")
-    remote = os.fsencode(tmp_path) + b"/remote-file"
-    fs_bytes.put_file(str(source), remote)
-    assert fs_bytes.info(remote)["name"] == remote
-    destination = tmp_path / "local-copy"
-    fs_bytes.get_file(remote, str(destination))
-    assert destination.read_bytes() == b"data"
-    fs_bytes.pipe_file(remote, b"piped data")
-    assert fs_bytes.cat_file(remote) == b"piped data"
-
-
-@pytest.mark.parametrize("operation", ["put", "pipe", "copy", "checksum"])
-def test_bytes_file_operations(fs_bytes, tmp_path, operation):
-    local = tmp_path / "source"
-    data = b"file data" * 10000
-    local.write_bytes(data)
-    destination = tmp_path / "nested" / "a file ' $name"
-    path = os.fsencode(destination)
-    if operation == "put":
-        fs_bytes.put_file(str(local), path)
-    elif operation == "pipe":
-        fs_bytes.pipe_file(path, data)
-    elif operation == "copy":
-        destination.parent.mkdir()
-        fs_bytes.cp_file(os.fsencode(local), path)
-    else:
-        destination.parent.mkdir()
-        destination.write_bytes(data)
-        assert fs_bytes.checksum(path) == hashlib.md5(data).hexdigest()
-    assert destination.read_bytes() == data
-
-
-@pytest.mark.parametrize("detail", [True, False])
-def test_bytes_ls_omits_dot_entries(fs_bytes, tmp_path, monkeypatch, detail):
-    (tmp_path / "data").write_bytes(b"data")
-    path = os.fsencode(tmp_path)
-    original = SFTPClient.readdir
-
-    async def readdir(channel, path):
-        entries = await original(channel, path)
-        attrs = await channel.stat(path)
-        return entries + [
-            SFTPName(name, attrs=attrs) for name in (b"", b".", b"..")
-        ]
-
-    monkeypatch.setattr(SFTPClient, "readdir", readdir)
-    listing = fs_bytes.ls(path, detail=detail)
-    names = [info["name"] for info in listing] if detail else listing
-    assert names == [path + b"/data"]
+    assert fs_bytes.ls(encoded, detail=False) == [encoded + b"/data.txt"]
+    assert fs_bytes.cat_file(encoded + b"/data.txt") == b"data"
 
 
 def test_info(fs, remote_dir, plain_remote_dir):
@@ -305,6 +192,30 @@ def test_info(fs, remote_dir, plain_remote_dir):
 
     details = fs.info(remote_dir + "/dir/")
     assert details["name"] == plain_remote_dir + "/dir/"
+
+
+def test_bytes_info(fs_bytes, tmp_path):
+    (tmp_path / "dir").mkdir()
+    (tmp_path / "dir" / "a.txt").write_bytes(b"data")
+    directory = os.fsencode(tmp_path / "dir")
+    file = directory + b"/a.txt"
+
+    details = fs_bytes.info(file)
+    assert details["type"] == "file"
+    assert details["name"] == file
+    assert details["size"] == 4
+    assert fs_bytes.exists(file)
+    assert fs_bytes.isfile(file)
+    assert fs_bytes.size(file) == 4
+    assert fs_bytes.modified(file) == details["mtime"]
+
+    details = fs_bytes.info(directory)
+    assert details["type"] == "directory"
+    assert details["name"] == directory + b"/"
+    assert fs_bytes.isdir(directory)
+
+    assert fs_bytes.info(directory + b"/")["name"] == directory + b"/"
+    assert fs_bytes.info(b"/")["name"] == b"/"
 
 
 def test_info_timestamps_are_tz_aware_utc(fs, remote_dir):
@@ -399,6 +310,29 @@ def test_copy(fs, remote_dir):
     assert strip_keys(initial_info) == strip_keys(secondary_info)
 
 
+def test_bytes_cp_file(fs_bytes, tmp_path):
+    (tmp_path / "a file ' $name").write_bytes(b"data")
+    fs_bytes.cp_file(
+        os.fsencode(tmp_path / "a file ' $name"),
+        os.fsencode(tmp_path / "copy ' $name"),
+    )
+    assert (tmp_path / "copy ' $name").read_bytes() == b"data"
+
+
+def test_bytes_cp_file_non_utf8_name(fs_bytes, non_utf8_file):
+    fs_bytes.cp_file(non_utf8_file, non_utf8_file + b"-copy")
+    with open(non_utf8_file + b"-copy", "rb") as file:
+        assert file.read() == b"data"
+
+
+def test_bytes_cp_file_missing_non_utf8_name(fs_bytes, tmp_path):
+    path = os.fsencode(tmp_path) + b"/missing-\xff"
+    with pytest.raises(FileNotFoundError):
+        fs_bytes.cp_file(path, path + b"-copy")
+    # The error output must not close the connection
+    assert fs_bytes.ls(os.fsencode(tmp_path)) == []
+
+
 def test_rm(fs, remote_dir):
     fs.touch(remote_dir + "/a.txt")
     fs.rm(remote_dir + "/a.txt")
@@ -417,6 +351,17 @@ def test_rm(fs, remote_dir):
     assert not fs.exists(remote_dir + "/dir")
 
 
+def test_bytes_rm(fs_bytes, tmp_path):
+    (tmp_path / "a.txt").write_bytes(b"data")
+    fs_bytes.rm(os.fsencode(tmp_path / "a.txt"))
+    assert not (tmp_path / "a.txt").exists()
+
+    (tmp_path / "dir").mkdir()
+    (tmp_path / "dir" / "a.txt").write_bytes(b"data")
+    fs_bytes.rm(os.fsencode(tmp_path / "dir"), recursive=True)
+    assert not (tmp_path / "dir").exists()
+
+
 def test_checksum(fs, remote_dir):
     data = b"iterative.ai"
 
@@ -425,6 +370,24 @@ def test_checksum(fs, remote_dir):
 
     checksum = hashlib.md5(data).hexdigest()
     assert fs.checksum(remote_dir + "/a.txt") == checksum
+
+
+def test_bytes_checksum(fs_bytes, tmp_path):
+    (tmp_path / "a file ' $name").write_bytes(b"data")
+    path = os.fsencode(tmp_path / "a file ' $name")
+    assert fs_bytes.checksum(path) == hashlib.md5(b"data").hexdigest()
+
+
+def test_bytes_checksum_non_utf8_name(fs_bytes, non_utf8_file):
+    checksum = hashlib.md5(b"data").hexdigest()
+    assert fs_bytes.checksum(non_utf8_file) == checksum
+
+
+def test_bytes_checksum_missing_non_utf8_name(fs_bytes, tmp_path):
+    with pytest.raises(FileNotFoundError):
+        fs_bytes.checksum(os.fsencode(tmp_path) + b"/missing-\xff")
+    # The error output must not close the connection
+    assert fs_bytes.ls(os.fsencode(tmp_path)) == []
 
 
 def test_ls(fs, remote_dir, plain_remote_dir):
@@ -448,6 +411,25 @@ def test_ls(fs, remote_dir, plain_remote_dir):
     expected.sort(key=by_name)
 
     assert dirs == expected
+
+
+@pytest.mark.parametrize("detail", [True, False])
+def test_bytes_ls_omits_dot_entries(fs_bytes, tmp_path, monkeypatch, detail):
+    (tmp_path / "data").write_bytes(b"data")
+    path = os.fsencode(tmp_path)
+    original = SFTPClient.readdir
+
+    async def readdir(channel, path):
+        entries = await original(channel, path)
+        attrs = await channel.stat(path)
+        return entries + [
+            SFTPName(name, attrs=attrs) for name in (b"", b".", b"..")
+        ]
+
+    monkeypatch.setattr(SFTPClient, "readdir", readdir)
+    listing = fs_bytes.ls(path, detail=detail)
+    names = [info["name"] for info in listing] if detail else listing
+    assert names == [path + b"/data"]
 
 
 def test_walk(fs, remote_dir, plain_remote_dir):
@@ -512,6 +494,31 @@ def test_strip_protocol():
 
     # list
     assert strip(["foo/bar/1", "foo/bar/2"]) == ["foo/bar/1", "foo/bar/2"]
+
+
+@pytest.mark.parametrize(
+    "path, parent",
+    [
+        ("ssh://host/a/b", "/a"),
+        ("/a/b", "/a"),
+        ("/a/b/", "/a"),
+        ("/a", ""),
+        ("/", ""),
+        ("a/b", "a"),
+        ("a", ""),
+        ("", ""),
+        (b"/a/b", b"/a"),
+        (b"/a/b/", b"/a"),
+        (b"/a", b""),
+        (b"/", b""),
+        (b"a/b", b"a"),
+        (b"a", b""),
+        (b"", b""),
+    ],
+)
+def test_parent(path, parent):
+    # Bytes paths get the same parents as str paths
+    assert SSHFileSystem._parent(path) == parent
 
 
 def test_mkdir(fs, remote_dir):
@@ -687,6 +694,14 @@ def test_put_file(fs, remote_dir, file_path, tmp_path):
         assert stream.read() == b"data"
 
 
+@pytest.mark.parametrize("file_path", [b"a.txt", b"dir/a.txt"])
+def test_bytes_put_file(fs_bytes, tmp_path, file_path):
+    (tmp_path / "upload.txt").write_bytes(b"data")
+    remote_file = os.fsencode(tmp_path) + b"/" + file_path
+    fs_bytes.put_file(str(tmp_path / "upload.txt"), remote_file)
+    assert (tmp_path / os.fsdecode(file_path)).read_bytes() == b"data"
+
+
 @pytest.mark.parametrize("file_path", ["a.txt", "dir/a.txt"])
 def test_get_file(fs, remote_dir, file_path, tmp_path):
     remote_file = remote_dir + f"/{file_path}"
@@ -697,6 +712,13 @@ def test_get_file(fs, remote_dir, file_path, tmp_path):
 
     local_file = tmp_path / "downloaded.txt"
     fs.get_file(remote_file, str(local_file))
+    assert local_file.read_bytes() == b"data"
+
+
+def test_bytes_get_file(fs_bytes, tmp_path):
+    (tmp_path / "a.txt").write_bytes(b"data")
+    local_file = tmp_path / "downloaded.txt"
+    fs_bytes.get_file(os.fsencode(tmp_path / "a.txt"), str(local_file))
     assert local_file.read_bytes() == b"data"
 
 
@@ -751,3 +773,9 @@ def test_pipe_file(fs, remote_dir):
         assert (
             f.read() == test_data
         ), "The data read from the file does not match the data written."
+
+
+@pytest.mark.parametrize("file_path", [b"a.txt", b"dir/a.txt"])
+def test_bytes_pipe_file(fs_bytes, tmp_path, file_path):
+    fs_bytes.pipe_file(os.fsencode(tmp_path) + b"/" + file_path, b"data")
+    assert (tmp_path / os.fsdecode(file_path)).read_bytes() == b"data"
