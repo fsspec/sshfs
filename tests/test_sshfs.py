@@ -736,6 +736,21 @@ def test_get_file(fs, remote_dir, file_path, tmp_path):
     assert local_file.read_bytes() == b"data"
 
 
+def test_get_recursive(fs, remote_dir, plain_remote_dir, tmp_path):
+    remote = Path(plain_remote_dir)
+    (remote / "dir").mkdir()
+    (remote / "empty").mkdir()
+    (remote / "a.txt").write_bytes(b"a")
+    (remote / "dir" / "b.txt").write_bytes(b"b")
+    local = tmp_path / "local"
+
+    fs.get(remote_dir + "/", str(local) + "/", recursive=True)
+
+    assert (local / "a.txt").read_bytes() == b"a"
+    assert (local / "dir" / "b.txt").read_bytes() == b"b"
+    assert (local / "empty").is_dir()
+
+
 def test_concurrency_for_raw_commands(fs, remote_dir):
     with fs.open(remote_dir + "/cp_data", "wb") as stream:
         stream.write(b"hello!")

@@ -1,4 +1,5 @@
 import asyncio
+import os
 import posixpath
 import stat
 import weakref
@@ -6,7 +7,7 @@ from contextlib import AsyncExitStack, suppress
 from datetime import UTC, datetime
 
 import asyncssh
-from asyncssh.sftp import SFTPOpUnsupported
+from asyncssh.sftp import SFTPFailure, SFTPFileIsADirectory, SFTPOpUnsupported
 from fsspec.asyn import (
     AsyncFileSystem,
     FSTimeoutError,
@@ -293,12 +294,18 @@ class SSHFileSystem(AsyncFileSystem):
     ):
         lpath = self._strip_protocol(lpath)
         async with self._pool.get() as channel:
-            await channel.get(
-                lpath,
-                rpath,
-                block_size=block_size,
-                progress_handler=as_progress_handler(callback),
-            )
+            try:
+                await channel.get(
+                    lpath,
+                    rpath,
+                    block_size=block_size,
+                    progress_handler=as_progress_handler(callback),
+                )
+            except (SFTPFailure, SFTPFileIsADirectory):
+                # fsspec's recursive get passes directories too
+                if not await channel.isdir(lpath):
+                    raise
+                os.makedirs(rpath, exist_ok=True)
 
     @wrap_exceptions
     async def _cp_file(self, lpath, rpath, **kwargs):
