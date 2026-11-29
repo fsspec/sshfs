@@ -4,6 +4,7 @@ import posixpath
 import secrets
 import warnings
 from concurrent import futures
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from importlib.metadata import entry_points
 from pathlib import Path
@@ -310,6 +311,15 @@ def test_copy(fs, remote_dir):
     assert strip_keys(initial_info) == strip_keys(secondary_info)
 
 
+def test_cp_file_leading_dash(fs, tmp_path, monkeypatch):
+    # A relative path is the only way to start a name with "-". The mock
+    # server resolves it against the current directory.
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "-r").write_bytes(b"data")
+    fs.cp_file("-r", "-r-copy")
+    assert (tmp_path / "-r-copy").read_bytes() == b"data"
+
+
 def test_bytes_cp_file(fs_bytes, tmp_path):
     (tmp_path / "a file ' $name").write_bytes(b"data")
     fs_bytes.cp_file(
@@ -370,6 +380,18 @@ def test_checksum(fs, remote_dir):
 
     checksum = hashlib.md5(data).hexdigest()
     assert fs.checksum(remote_dir + "/a.txt") == checksum
+
+
+@pytest.mark.parametrize("name", ["-", "-r"])
+def test_checksum_leading_dash(fs, tmp_path, monkeypatch, name):
+    # A relative path is the only way to start a name with "-". The mock
+    # server resolves it against the current directory.
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / name).write_bytes(b"data")
+    # md5sum and md5 read stdin when they get "-" or no file, and the
+    # command's stdin is never closed, so a regression hangs without timeout
+    checksum = fs.checksum(name, timeout=10)
+    assert checksum == hashlib.md5(b"data").hexdigest()
 
 
 def test_bytes_checksum(fs_bytes, tmp_path):
@@ -694,6 +716,27 @@ def test_put_file(fs, remote_dir, file_path, tmp_path):
         assert stream.read() == b"data"
 
 
+def test_put_file_relative_path(fs, tmp_path, monkeypatch):
+    # The mock server resolves relative paths against the current directory
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "upload.txt").write_bytes(b"data")
+    fs.put_file(str(tmp_path / "upload.txt"), "a.txt")
+    assert (tmp_path / "a.txt").read_bytes() == b"data"
+
+
+def test_put_file_top_level_path(fs, tmp_path, monkeypatch):
+    # The tests can't write to "/", so the upload is stubbed out
+    uploads = []
+
+    async def put(self, lpath, rpath, **kwargs):
+        uploads.append(rpath)
+
+    monkeypatch.setattr(SFTPClient, "put", put)
+    (tmp_path / "upload.txt").write_bytes(b"data")
+    fs.put_file(str(tmp_path / "upload.txt"), "/a.txt")
+    assert uploads == ["/a.txt"]
+
+
 @pytest.mark.parametrize("file_path", [b"a.txt", b"dir/a.txt"])
 def test_bytes_put_file(fs_bytes, tmp_path, file_path):
     (tmp_path / "upload.txt").write_bytes(b"data")
@@ -773,6 +816,33 @@ def test_pipe_file(fs, remote_dir):
         assert (
             f.read() == test_data
         ), "The data read from the file does not match the data written."
+
+
+def test_pipe_file_relative_path(fs, tmp_path, monkeypatch):
+    # The mock server resolves relative paths against the current directory
+    monkeypatch.chdir(tmp_path)
+    fs.pipe_file("a.txt", b"data")
+    assert (tmp_path / "a.txt").read_bytes() == b"data"
+
+
+def test_pipe_file_top_level_path(fs, monkeypatch):
+    # The tests can't write to "/", so the file is written to memory
+    written = {}
+
+    class File:
+        def __init__(self, path):
+            self.path = path
+
+        async def write(self, data):
+            written[self.path] = data
+
+    @asynccontextmanager
+    async def open(self, path, mode):
+        yield File(path)
+
+    monkeypatch.setattr(SFTPClient, "open", open)
+    fs.pipe_file("/a.txt", b"data")
+    assert written == {"/a.txt": b"data"}
 
 
 @pytest.mark.parametrize("file_path", [b"a.txt", b"dir/a.txt"])
