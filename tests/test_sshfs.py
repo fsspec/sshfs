@@ -576,6 +576,15 @@ def test_exceptions(fs, remote_dir):
         fs.makedirs(remote_dir + "/dir/a/b/c")
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read any file")
+def test_permission_error(fs, plain_remote_dir):
+    path = Path(plain_remote_dir) / "a.txt"
+    path.write_bytes(b"data")
+    path.chmod(0)
+    with pytest.raises(PermissionError):
+        fs.cat_file(str(path))
+
+
 def test_open_block_size(fs, remote_dir):
     # mockssh (paramiko) does not implement limits@openssh.com, so the
     # tuned defaults must survive asyncssh's synthesized 16 KiB floors.
