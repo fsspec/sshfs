@@ -407,7 +407,8 @@ class SSHFileSystem(AsyncFileSystem):
         parts = result.stdout.strip().split()
         assert len(parts) >= 1
 
-        checksum = parts[part]
+        # md5sum starts the line with a backslash when it escapes the name
+        checksum = parts[part].removeprefix("\\")
         assert len(checksum) == 32
         return checksum
 
