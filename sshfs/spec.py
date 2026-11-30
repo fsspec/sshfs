@@ -512,6 +512,19 @@ class SSHFileSystem(AsyncFileSystem):
         # strictly closes the SSH connection.
         return await self._execute(command, errors="replace")
 
+    def get_mapper(self, root="", **kwargs):
+        """Create a key/value store at root, as in fsspec, where a key named
+        "~" is a file and not the home directory.
+
+        A mapper of the home directory ("") is rooted at ".", so its keys
+        become ./key paths. ``fsspec.get_mapper("ssh://host")`` builds the
+        mapper without this method, so a key named "~" there still means the
+        home directory.
+        """
+        if not self._strip_protocol(root):
+            root = "."
+        return super().get_mapper(root, **kwargs)
+
     def _open(self, path, *args, **kwargs):
         path = self._strip_protocol(path)
         return SSHFile(self, path, *args, **kwargs)

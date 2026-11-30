@@ -763,6 +763,21 @@ def test_mapper_top_level_key(fs, tmp_path, monkeypatch):
     assert (tmp_path / "a").read_bytes() == b"data"
 
 
+@pytest.mark.parametrize("root", ["", "ssh://host"])
+def test_mapper_home_directory_tilde_key(fs, tmp_path, monkeypatch, root):
+    # A key named "~" in a mapper of the home directory is a file named "~".
+    # The mock server resolves relative paths against the current directory.
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "~").write_bytes(b"tilde")
+    (tmp_path / "a.txt").write_bytes(b"data")
+    mapper = fs.get_mapper(root)
+
+    assert sorted(mapper) == ["a.txt", "~"]
+    assert mapper["~"] == b"tilde"
+    mapper["~"] = b"new"
+    assert (tmp_path / "~").read_bytes() == b"new"
+
+
 def test_exceptions(fs, remote_dir):
     with pytest.raises(FileNotFoundError):
         with fs.open(remote_dir + "/a.txt"):
