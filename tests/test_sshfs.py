@@ -626,6 +626,22 @@ def test_strip_protocol():
     assert strip("") == ""
     assert strip("ssh://host") == ""
     assert strip("foo/bar") == "foo/bar"
+    # A leading "~" means the home directory, so it becomes ".".
+    assert strip("ssh://host/~/foo/bar") == "./foo/bar"
+    assert strip("ssh://host/~") == "."
+    assert strip("~/foo/bar") == "./foo/bar"
+    assert strip("~") == "."
+    # A plain absolute path keeps a "~" at the root, such as one from ls("/")
+    assert strip("/~") == "/~"
+    assert strip("/~/foo/bar") == "/~/foo/bar"
+    # Only a whole "~" element counts.
+    assert strip("~foo/bar") == "~foo/bar"
+    assert strip("foo/~/bar") == "foo/~/bar"
+    # A file named "~" in the home directory keeps its name when stripped
+    # again, so ~/~/foo doesn't become ~/foo and then the home's foo.
+    assert strip("~/~/foo") == "./~/foo"
+    for path in ["~/~/foo", "ssh://host/~/~", "~/foo/~", "./~/foo", "/~/foo"]:
+        assert strip(strip(path)) == strip(path)
     # Regular absolute paths are unaffected.
     assert strip("/foo/bar") == "/foo/bar"
     assert strip("ssh://host/foo/bar") == "/foo/bar"
@@ -653,6 +669,57 @@ def test_strip_protocol():
 
     # list
     assert strip(["foo/bar/1", "foo/bar/2"]) == ["foo/bar/1", "foo/bar/2"]
+
+
+def test_home_directory_tilde(fs, ssh_server, tmp_path, monkeypatch):
+    # The mock server resolves relative paths against the current directory
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "a.txt").write_bytes(b"data")
+    url = f"ssh://user@{ssh_server.host}:{ssh_server.port}/~/a.txt"
+
+    assert fs.cat_file(url) == b"data"
+    assert fs.cat_file("~/a.txt") == b"data"
+
+
+def test_directory_named_tilde(fs, tmp_path, monkeypatch):
+    # The mock server resolves relative paths against the current directory
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "~").mkdir()
+    (tmp_path / "~" / "a.txt").write_bytes(b"inner")
+    (tmp_path / "a.txt").write_bytes(b"outer")
+
+    assert sorted(fs.ls("~", detail=False)) == ["./a.txt", "./~"]
+    assert sorted(fs.find("~")) == ["./a.txt", "./~/a.txt"]
+    assert sorted(fs.glob("~/*")) == ["./a.txt", "./~"]
+    # Listing "" names the directory "./~" too, so find doesn't recurse
+    # into the home directory through it
+    assert sorted(fs.find("")) == ["./~/a.txt", "a.txt"]
+
+    fs.rm("~/~/a.txt")
+    assert not (tmp_path / "~" / "a.txt").exists()
+    assert (tmp_path / "a.txt").read_bytes() == b"outer"
+
+
+@pytest.mark.parametrize("path", ["~", "~/"])
+def test_makedirs_tilde(fs, path, makedirs_calls):
+    fs.makedirs(path, exist_ok=True)
+    assert makedirs_calls == []
+
+
+def test_put_file_tilde_missing_error(
+    fs, tmp_path, monkeypatch, makedirs_calls
+):
+    # A missing file in the home directory isn't a missing parent: the
+    # error is raised without creating "." and retrying
+    async def put(self, *args, **kwargs):
+        raise SFTPNoSuchFile("No such file")
+
+    monkeypatch.setattr(SFTPClient, "put", put)
+    (tmp_path / "upload.txt").write_bytes(b"data")
+
+    with pytest.raises(FileNotFoundError):
+        fs.put_file(str(tmp_path / "upload.txt"), "~/a.txt")
+    assert makedirs_calls == []
 
 
 def test_mkdir(fs, remote_dir):
@@ -694,6 +761,27 @@ def test_mapper_top_level_key(fs, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     fs.get_mapper("")["a"] = b"data"
     assert (tmp_path / "a").read_bytes() == b"data"
+
+
+@pytest.mark.parametrize("root", ["", "ssh://host"])
+def test_mapper_home_directory_tilde_key(fs, tmp_path, monkeypatch, root):
+    # A key named "~" in a mapper of the home directory is a file named "~".
+    # The mock server resolves relative paths against the current directory.
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "~").write_bytes(b"tilde")
+    (tmp_path / "a.txt").write_bytes(b"data")
+    mapper = fs.get_mapper(root)
+
+    assert sorted(mapper) == ["a.txt", "~"]
+    assert mapper["~"] == b"tilde"
+    mapper["~"] = b"new"
+    assert (tmp_path / "~").read_bytes() == b"new"
+
+
+def test_get_mapper_positional_arguments(fs, tmp_path):
+    # check=False, create=True, as fsspec's get_mapper takes them
+    fs.get_mapper(str(tmp_path / "new"), False, True)
+    assert (tmp_path / "new").is_dir()
 
 
 def test_exceptions(fs, remote_dir):

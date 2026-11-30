@@ -47,6 +47,14 @@ def _quote(path):
     return b"'" + path.replace(b"'", b"'\\''") + b"'"
 
 
+def _escape_tilde(path):
+    """Keep a relative path whose first element is a file named "~", as in a
+    listing of "", from meaning the home directory."""
+    if isinstance(path, str) and (path == "~" or path.startswith("~/")):
+        return "./" + path
+    return path
+
+
 class SSHFileSystem(AsyncFileSystem):
     def __init__(
         self,
@@ -81,6 +89,13 @@ class SSHFileSystem(AsyncFileSystem):
         Methods called on an existing filesystem instance use its current
         SSH connection. The host, username, and port in string URLs are
         ignored; operations use only the path on the connected server.
+
+        The path in a URL is absolute, as in curl's sftp URLs:
+        ``ssh://host/data/file`` is ``/data/file``. A leading ``~`` means the
+        home directory, both in URLs (``ssh://host/~/file``) and in relative
+        paths (``~/file``), while ``/~/file`` is a file in a directory named
+        ``~`` at the root. OpenSSH's sftp and scp resolve URL paths against
+        the home directory instead.
 
         File names that aren't valid UTF-8 are returned as str with
         surrogate escapes, the way ``os.listdir`` returns them, and such a
@@ -146,6 +161,18 @@ class SSHFileSystem(AsyncFileSystem):
         # resolve against the home directory.
         if not stripped and inferred_path.startswith("/"):
             return "/"
+        # "~" as the first element means the home directory, as in curl's
+        # sftp URLs (ssh://host/~/file) and fsspec's local paths (~/file).
+        # It becomes ".", which servers resolve to the home directory, so a
+        # "~" element left after it stays a file named "~". A plain /~ path
+        # is a file named "~" at the root: only a URL's path starts with "/"
+        # before the "~".
+        relative = (
+            stripped.removeprefix("/") if inferred_path != path else stripped
+        )
+        if relative == "~" or relative.startswith("~/"):
+            rest = relative[2:].lstrip("/")
+            return posixpath.join(".", rest) if rest else "."
         return stripped
 
     @staticmethod
@@ -336,7 +363,9 @@ class SSHFileSystem(AsyncFileSystem):
             if file_attr.filename in ["", ".", ".."]:
                 continue
             info = self._decode_attributes(file_attr.attrs)
-            info["name"] = posixpath.join(path, file_attr.filename)
+            # A file named "~" in the home directory isn't the home directory
+            name = posixpath.join(path, file_attr.filename)
+            info["name"] = _escape_tilde(name)
             infos.append(info)
 
         # TODO: listings cache
@@ -362,9 +391,9 @@ class SSHFileSystem(AsyncFileSystem):
         self, path, *, exist_ok=False, permissions=511, **kwargs
     ):
         path = self._strip_protocol(path)
-        # The home directory ("") and the root always exist. asyncssh would
-        # send mkdir(""), which the server rejects.
-        if exist_ok and path in ("", "/"):
+        # The home directory ("" or ".") and the root always exist. asyncssh
+        # would send mkdir(""), which the server rejects.
+        if exist_ok and path in ("", ".", "/"):
             return
         attrs = asyncssh.SFTPAttrs(permissions=permissions)
         async with self._pool.get() as channel:
@@ -483,6 +512,19 @@ class SSHFileSystem(AsyncFileSystem):
         # strictly closes the SSH connection.
         return await self._execute(command, errors="replace")
 
+    def get_mapper(self, root="", *args, **kwargs):
+        """Create a key/value store at root, as in fsspec, where a key named
+        "~" is a file and not the home directory.
+
+        A mapper of the home directory ("") is rooted at ".", so its keys
+        become ./key paths. ``fsspec.get_mapper("ssh://host")`` builds the
+        mapper without this method, so a key named "~" there still means the
+        home directory.
+        """
+        if not self._strip_protocol(root):
+            root = "."
+        return super().get_mapper(root, *args, **kwargs)
+
     def _open(self, path, *args, **kwargs):
         path = self._strip_protocol(path)
         return SSHFile(self, path, *args, **kwargs)
@@ -517,9 +559,9 @@ class SSHFileSystem(AsyncFileSystem):
                 return await upload(channel)
         except (asyncssh.SFTPNoSuchFile, asyncssh.SFTPNoSuchPath):
             # Servers report a missing parent as either, depending on the
-            # SFTP version. "" means the parent is the root or the home
+            # SFTP version. "" and "." mean the parent is the root or the home
             # directory, which exist, so a missing parent isn't the problem.
-            if not (parent := self._parent(path)):
+            if (parent := self._parent(path)) in ("", "."):
                 raise
         await self._makedirs(parent, exist_ok=True)
         async with self._pool.get() as channel:
