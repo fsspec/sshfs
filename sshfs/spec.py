@@ -240,13 +240,15 @@ class SSHFileSystem(AsyncFileSystem):
     async def _info(self, path, **kwargs):
         path = self._strip_protocol(path)
         async with self._pool.get() as channel:
-            attributes = await channel.stat(path)
+            # "" is the home directory, which servers know as "."
+            attributes = await channel.stat(path or ".")
 
         info = self._decode_attributes(attributes)
-        path = path.rstrip("/")
-        if info["type"] == "directory":
-            path += "/"
-        info["name"] = path
+        name = path.rstrip("/")
+        # The home directory keeps the name "", so it isn't confused with "/"
+        if info["type"] == "directory" and path:
+            name += "/"
+        info["name"] = name
         return info
 
     @wrap_exceptions
@@ -326,7 +328,8 @@ class SSHFileSystem(AsyncFileSystem):
     async def _ls(self, path, detail=True, **kwargs):
         path = self._strip_protocol(path)
         async with self._pool.get() as channel:
-            file_attrs = await channel.readdir(path)
+            # "" is the home directory, which servers know as "."
+            file_attrs = await channel.readdir(path or ".")
 
         infos = []
         for file_attr in file_attrs:
