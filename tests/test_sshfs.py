@@ -778,6 +778,12 @@ def test_mapper_home_directory_tilde_key(fs, tmp_path, monkeypatch, root):
     assert (tmp_path / "~").read_bytes() == b"new"
 
 
+def test_get_mapper_positional_arguments(fs, tmp_path):
+    # check=False, create=True, as fsspec's get_mapper takes them
+    fs.get_mapper(str(tmp_path / "new"), False, True)
+    assert (tmp_path / "new").is_dir()
+
+
 def test_exceptions(fs, remote_dir):
     with pytest.raises(FileNotFoundError):
         with fs.open(remote_dir + "/a.txt"):
