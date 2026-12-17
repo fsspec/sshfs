@@ -18,6 +18,7 @@ from asyncssh import OPEN_REQUEST_SESSION_FAILED, ChannelOpenError
 from asyncssh.sftp import (
     SFTPAttrs,
     SFTPClient,
+    SFTPClientFile,
     SFTPFailure,
     SFTPFileAlreadyExists,
     SFTPNoSuchFile,
@@ -1053,6 +1054,98 @@ def test_cat_file_sync(fs, remote_dir, plain_remote_dir):
     assert (
         read_content == test_content
     ), "The content read from the file does not match the content written."
+
+
+@pytest.mark.parametrize(
+    "start, end",
+    [
+        (None, None),
+        (3, 10),
+        (3, None),
+        (None, 5),
+        (0, 5),
+        (None, 0),
+        (3, 0),
+        (-4, None),
+        (2, -2),
+        (-6, -1),
+        (-100, None),
+        (None, -100),
+        (5, 5),
+        (10, 5),
+        (15, 100),
+        (20, None),
+        (100, None),
+        (100, 200),
+    ],
+)
+def test_cat_file_range(fs, plain_remote_dir, start, end):
+    content = b"0123456789abcdefghij"
+    path = Path(plain_remote_dir) / "a.txt"
+    path.write_bytes(content)
+    assert fs.cat_file(str(path), start=start, end=end) == content[start:end]
+
+
+@pytest.mark.parametrize(
+    "start, end, needs_size",
+    [
+        (1000, 301_000, False),
+        (None, 300_000, False),
+        (200_000, None, True),
+        (-300_000, None, True),
+        (1000, -1000, True),
+    ],
+)
+def test_cat_file_range_requests(
+    fs, plain_remote_dir, monkeypatch, start, end, needs_size
+):
+    # Larger than one SFTP read, so the ranges take several requests
+    content = secrets.token_bytes(500_000)
+    path = Path(plain_remote_dir) / "a.bin"
+    path.write_bytes(content)
+
+    bytes_read = 0
+    size_requests = 0
+    original_read = SFTPClientFile.read
+    original_stat = SFTPClientFile.stat
+
+    async def read(self, *args, **kwargs):
+        nonlocal bytes_read
+        data = await original_read(self, *args, **kwargs)
+        bytes_read += len(data)
+        return data
+
+    async def stat(self, *args, **kwargs):
+        nonlocal size_requests
+        size_requests += 1
+        return await original_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(SFTPClientFile, "read", read)
+    monkeypatch.setattr(SFTPClientFile, "stat", stat)
+
+    expected = content[start:end]
+    # Compared outside the assert, since pytest's diff of them is huge
+    matches = fs.cat_file(str(path), start=start, end=end) == expected
+    assert matches
+
+    # Only the range is read, and the size is requested only if needed
+    assert bytes_read == len(expected)
+    assert bool(size_requests) == needs_size
+
+
+def test_cat_file_range_missing_file(fs, plain_remote_dir):
+    with pytest.raises(FileNotFoundError):
+        fs.cat_file(plain_remote_dir + "/missing.txt", start=0, end=5)
+
+
+def test_cat_ranges(fs, plain_remote_dir):
+    path = Path(plain_remote_dir) / "a.txt"
+    path.write_bytes(b"0123456789abcdefghij")
+    assert fs.cat_ranges([str(path)] * 3, [0, 5, -4], [5, 8, None]) == [
+        b"01234",
+        b"567",
+        b"ghij",
+    ]
 
 
 def test_pipe_file(fs, remote_dir):
