@@ -380,7 +380,9 @@ class SSHFileSystem(AsyncFileSystem):
     ):
         path = self._strip_protocol(path)
         if create_parents:
-            return await self._makedirs(path, exist_ok=True)
+            return await self._makedirs(
+                path, exist_ok=True, permissions=permissions
+            )
 
         attrs = asyncssh.SFTPAttrs(permissions=permissions)
         async with self._pool.get() as channel:
