@@ -3,6 +3,7 @@ import os
 import posixpath
 import secrets
 import shutil
+import stat
 import warnings
 from concurrent import futures
 from contextlib import asynccontextmanager
@@ -736,6 +737,13 @@ def test_mkdir(fs, remote_dir):
 
     fs.mkdir(remote_dir + "dir/sub", create_parents=False)
     assert fs.isdir(remote_dir + "dir/sub")
+
+
+@pytest.mark.parametrize("create_parents", [True, False])
+def test_mkdir_permissions(fs, remote_dir, create_parents):
+    path = remote_dir + "private"
+    fs.mkdir(path, create_parents=create_parents, permissions=0o700)
+    assert stat.S_IMODE(fs.info(path)["permissions"]) == 0o700
 
 
 def test_makedirs(fs, remote_dir):
