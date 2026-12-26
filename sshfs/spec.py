@@ -5,6 +5,7 @@ import stat
 import weakref
 from contextlib import AsyncExitStack, suppress
 from datetime import UTC, datetime
+from glob import has_magic
 
 import asyncssh
 from asyncssh.sftp import (
@@ -435,8 +436,19 @@ class SSHFileSystem(AsyncFileSystem):
         if isinstance(path, (str, bytes)):
             path = [path]
 
-        coros = []
+        # A glob pattern stands for the paths it matches, as in fsspec's rm
+        paths = []
         for sub_path in path:
+            if isinstance(sub_path, str) and has_magic(sub_path):
+                matches = await self._glob(sub_path)
+                if not matches:
+                    raise FileNotFoundError(sub_path)
+                paths.extend(matches)
+            else:
+                paths.append(sub_path)
+
+        coros = []
+        for sub_path in paths:
             if await self._isdir(sub_path):
                 coro = self._rmdir(sub_path, recursive, **kwargs)
             else:

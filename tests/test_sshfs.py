@@ -376,6 +376,21 @@ def test_rm(fs, remote_dir):
     assert not fs.exists(remote_dir + "/dir")
 
 
+def test_rm_glob(fs, remote_dir):
+    for name in ["a.txt", "b.txt", "c.csv"]:
+        fs.touch(remote_dir + "/" + name)
+    fs.mkdir(remote_dir + "/dir.txt")
+    fs.touch(remote_dir + "/dir.txt/d")
+
+    fs.rm(remote_dir + "/*.txt", recursive=True)
+    assert [
+        posixpath.basename(p) for p in fs.ls(remote_dir, detail=False)
+    ] == ["c.csv"]
+
+    with pytest.raises(FileNotFoundError):
+        fs.rm(remote_dir + "/*.txt")
+
+
 def test_rmdir_removes_directory(fs, remote_dir):
     path = remote_dir + "/empty"
     fs.mkdir(path)
