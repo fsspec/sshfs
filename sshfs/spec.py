@@ -1,4 +1,5 @@
 import asyncio
+import errno
 import os
 import posixpath
 import stat
@@ -431,25 +432,45 @@ class SSHFileSystem(AsyncFileSystem):
 
     rmdir = sync_wrapper(_rmdir)
 
+    async def _rm_targets(self, path, recursive):
+        """Return {path: is_dir} for everything that rm(path) deletes."""
+        # An existing "photo[1].jpg" is a file name, not a pattern
+        if (
+            isinstance(path, bytes)
+            or not has_magic(path)
+            or await self._exists(path)
+        ):
+            return {path: await self._isdir(path)}
+
+        matches = await self._glob(path, detail=True)
+        if not matches:
+            raise FileNotFoundError(
+                errno.ENOENT, os.strerror(errno.ENOENT), path
+            )
+
+        targets = {}
+        trees = ()
+        for name, info in matches.items():
+            # rmtree deletes what is inside a matched directory
+            if name.startswith(trees):
+                continue
+            targets[name] = info["type"] == "directory"
+            if recursive and targets[name]:
+                trees += (name + "/",)
+        return targets
+
     async def _rm(self, path, recursive=False, **kwargs):
         path = self._strip_protocol(path)
         if isinstance(path, (str, bytes)):
             path = [path]
 
-        # A glob pattern stands for the paths it matches, as in fsspec's rm
-        paths = []
+        targets = {}
         for sub_path in path:
-            if isinstance(sub_path, str) and has_magic(sub_path):
-                matches = await self._glob(sub_path)
-                if not matches:
-                    raise FileNotFoundError(sub_path)
-                paths.extend(matches)
-            else:
-                paths.append(sub_path)
+            targets.update(await self._rm_targets(sub_path, recursive))
 
         coros = []
-        for sub_path in paths:
-            if await self._isdir(sub_path):
+        for sub_path, is_dir in targets.items():
+            if is_dir:
                 coro = self._rmdir(sub_path, recursive, **kwargs)
             else:
                 coro = self._rm_file(sub_path)

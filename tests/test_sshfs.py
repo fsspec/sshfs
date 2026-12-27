@@ -376,19 +376,45 @@ def test_rm(fs, remote_dir):
     assert not fs.exists(remote_dir + "/dir")
 
 
-def test_rm_glob(fs, remote_dir):
+def test_rm_glob(fs, remote_dir, plain_remote_dir):
     for name in ["a.txt", "b.txt", "c.csv"]:
         fs.touch(remote_dir + "/" + name)
     fs.mkdir(remote_dir + "/dir.txt")
     fs.touch(remote_dir + "/dir.txt/d")
 
     fs.rm(remote_dir + "/*.txt", recursive=True)
-    assert [
-        posixpath.basename(p) for p in fs.ls(remote_dir, detail=False)
-    ] == ["c.csv"]
+    assert os.listdir(plain_remote_dir) == ["c.csv"]
 
     with pytest.raises(FileNotFoundError):
         fs.rm(remote_dir + "/*.txt")
+
+
+def test_rm_existing_name_with_glob_characters(
+    fs, remote_dir, plain_remote_dir
+):
+    fs.touch(remote_dir + "/photo[1].jpg")
+    fs.touch(remote_dir + "/photo1.jpg")
+
+    fs.rm(remote_dir + "/photo[1].jpg")
+    assert os.listdir(plain_remote_dir) == ["photo1.jpg"]
+
+
+def test_rm_recursive_glob_with_nested_matches(
+    fs, remote_dir, plain_remote_dir
+):
+    fs.makedirs(remote_dir + "/dir/sub")
+    fs.touch(remote_dir + "/dir/a")
+    fs.touch(remote_dir + "/dir/sub/b")
+
+    fs.rm(remote_dir + "/dir/**", recursive=True)
+    assert os.listdir(plain_remote_dir) == []
+
+
+def test_rm_overlapping_paths(fs, remote_dir, plain_remote_dir):
+    fs.touch(remote_dir + "/a.txt")
+
+    fs.rm([remote_dir + "/*.txt", remote_dir + "/a.txt"])
+    assert os.listdir(plain_remote_dir) == []
 
 
 def test_rmdir_removes_directory(fs, remote_dir):
