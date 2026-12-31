@@ -10,6 +10,10 @@ from glob import has_magic
 
 import asyncssh
 from asyncssh.sftp import (
+    FILEXFER_TYPE_DIRECTORY,
+    FILEXFER_TYPE_REGULAR,
+    FILEXFER_TYPE_SYMLINK,
+    FILEXFER_TYPE_UNKNOWN,
     SFTPFailure,
     SFTPFileAlreadyExists,
     SFTPFileIsADirectory,
@@ -238,14 +242,23 @@ class SSHFileSystem(AsyncFileSystem):
         return self._client
 
     def _decode_attributes(self, attributes):
-        if stat.S_ISDIR(attributes.permissions):
-            kind = "directory"
-        elif stat.S_ISREG(attributes.permissions):
-            kind = "file"
-        elif stat.S_ISLNK(attributes.permissions):
-            kind = "link"
+        if attributes.type == FILEXFER_TYPE_UNKNOWN:
+            # Older SFTP versions can encode the file type in the mode bits.
+            permissions = attributes.permissions or 0
+            if stat.S_ISDIR(permissions):
+                kind = "directory"
+            elif stat.S_ISREG(permissions):
+                kind = "file"
+            elif stat.S_ISLNK(permissions):
+                kind = "link"
+            else:
+                kind = "unknown"
         else:
-            kind = "unknown"
+            kind = {
+                FILEXFER_TYPE_DIRECTORY: "directory",
+                FILEXFER_TYPE_REGULAR: "file",
+                FILEXFER_TYPE_SYMLINK: "link",
+            }.get(attributes.type, "unknown")
 
         return {
             "size": attributes.size,
