@@ -38,6 +38,12 @@ class SSHFile(io.IOBase):
         self._file = sync(self.loop, self._open_file)
         self._closed = False
 
+        # What readline() has read and not returned yet is _ahead[_ahead_pos:]:
+        # the position of the remote file is at its end
+        self._ahead = b""
+        self._ahead_pos = 0
+        self._ahead_size = self.blocksize // self.max_requests
+
     def _determine_block_size(self, channel):
         # Use the limits reported by the server (limits@openssh.com) to
         # get the best performance. A zero max_packet_len means the
@@ -80,15 +86,82 @@ class SSHFile(io.IOBase):
                 max_requests=self.max_requests,
             )
 
-    read = _mirror_method("read")
-    seek = _mirror_method("seek")
-    tell = _mirror_method("tell")
+    _read = _mirror_method("read")
+    _seek = _mirror_method("seek")
+    _tell = _mirror_method("tell")
 
-    write = _mirror_method("write")
+    _write = _mirror_method("write")
     fsync = _mirror_method("fsync")
-    truncate = _mirror_method("truncate")
+    _truncate = _mirror_method("truncate")
 
     _close = _mirror_method("close")
+
+    def _drop_ahead(self):
+        # Put the remote file back to the position of this one
+        ahead = len(self._ahead) - self._ahead_pos
+        if ahead:
+            self._seek(-ahead, io.SEEK_CUR)
+        self._ahead = b""
+        self._ahead_pos = 0
+
+    def read(self, size=-1):
+        ahead = len(self._ahead) - self._ahead_pos
+        if not ahead:
+            return self._read(size)
+
+        if size is None or size < 0:
+            end = len(self._ahead)
+            rest = self._read()
+        else:
+            end = self._ahead_pos + min(size, ahead)
+            rest = self._read(size - ahead) if size > ahead else b""
+
+        data = self._ahead[self._ahead_pos : end] + rest
+        self._ahead_pos = end
+        return data
+
+    def readline(self, size=-1):
+        # io.IOBase.readline() sends a request for every byte
+        left = None if size is None or size < 0 else size
+        parts = []
+        while left != 0:
+            if self._ahead_pos == len(self._ahead):
+                self._ahead = self._read(self._ahead_size)
+                self._ahead_pos = 0
+                if not self._ahead:
+                    break
+
+                # A single request for the first lines, and as many at once
+                # as read() sends for a long file
+                self._ahead_size = min(2 * self._ahead_size, self.blocksize)
+
+            start = self._ahead_pos
+            end = self._ahead.find(b"\n", start) + 1 or len(self._ahead)
+            if left is not None:
+                end = min(end, start + left)
+                left -= end - start
+
+            self._ahead_pos = end
+            parts.append(self._ahead[start:end])
+            if parts[-1].endswith(b"\n"):
+                break
+
+        return b"".join(parts)
+
+    def seek(self, offset, whence=io.SEEK_SET):
+        self._drop_ahead()
+        return self._seek(offset, whence)
+
+    def tell(self):
+        return self._tell() - (len(self._ahead) - self._ahead_pos)
+
+    def write(self, data):
+        self._drop_ahead()
+        return self._write(data)
+
+    def truncate(self, size=None):
+        self._drop_ahead()
+        return self._truncate(size)
 
     def readable(self):
         return "r" in self.mode or "+" in self.mode
@@ -105,6 +178,8 @@ class SSHFile(io.IOBase):
 
         self._close()
         self._closed = True
+        self._ahead = b""
+        self._ahead_pos = 0
 
     def __enter__(self):
         return self

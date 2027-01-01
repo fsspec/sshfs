@@ -1,4 +1,5 @@
 import hashlib
+import io
 import os
 import posixpath
 import secrets
@@ -19,6 +20,7 @@ from asyncssh import OPEN_REQUEST_SESSION_FAILED, ChannelOpenError
 from asyncssh.sftp import (
     SFTPAttrs,
     SFTPClient,
+    SFTPClientFile,
     SFTPFailure,
     SFTPFileAlreadyExists,
     SFTPNoSuchFile,
@@ -935,6 +937,111 @@ def test_open_rwa(fs, remote_dir):
 
     with fs.open(remote_dir + "/c.txt", "rb") as stream:
         assert stream.read() == data * 400
+
+
+@pytest.fixture
+def remote_reads(monkeypatch):
+    """The sizes that the files ask the server for"""
+    sizes = []
+    read = SFTPClientFile.read
+
+    async def spy(self, size=-1, offset=None):
+        sizes.append(size)
+        return await read(self, size, offset)
+
+    monkeypatch.setattr(SFTPClientFile, "read", spy)
+    return sizes
+
+
+def test_read_lines(fs, remote_dir, remote_reads):
+    path = remote_dir + "/a.txt"
+    lines = [b"x" * (i % 200) + b"\n" for i in range(5000)]
+    lines += [b"x" * 300_000 + b"\n", b"\n", b"no newline"]
+    fs.pipe_file(path, b"".join(lines))
+
+    with fs.open(path, "rb") as stream:
+        assert stream.readline() == lines[0]
+        # Not a request for every byte
+        assert remote_reads == [READ_BLOCK_SIZE]
+
+        assert list(stream) == lines[1:]
+        assert stream.readline() == b""
+        assert stream.tell() == sum(map(len, lines))
+        # Each block is twice as large as the one before
+        assert len(remote_reads) < 10
+
+        assert stream.seek(0) == 0
+        assert stream.readlines() == lines
+
+
+def test_readline_size(fs, remote_dir):
+    path = remote_dir + "/a.txt"
+    fs.pipe_file(path, b"one\ntwo\nthree")
+    with fs.open(path, "rb") as stream:
+        assert stream.readline(0) == b""
+        assert stream.readline(2) == b"on"
+        assert stream.readline(2) == b"e\n"
+        assert stream.readline(4) == b"two\n"
+        assert stream.readline(None) == b"three"
+
+
+def test_readline_then_read(fs, remote_dir):
+    path = remote_dir + "/a.txt"
+    fs.pipe_file(path, b"one\ntwo\n" + b"x" * 200_000)
+    with fs.open(path, "rb") as stream:
+        assert stream.readline() == b"one\n"
+        assert stream.tell() == 4
+        assert stream.read(2) == b"tw"
+        assert stream.readline() == b"o\n"
+        assert stream.read(150_000) == b"x" * 150_000
+        assert stream.tell() == 150_008
+        assert stream.read() == b"x" * 50_000
+
+        stream.seek(0)
+        assert stream.readline() == b"one\n"
+        assert stream.seek(1, io.SEEK_CUR) == 5
+        assert stream.readline() == b"wo\n"
+        assert stream.read() == b"x" * 200_000
+        assert stream.read() == b""
+
+
+def test_readline_then_write(fs, monkeypatch):
+    # mockssh can't read from a file that is open for writing too
+    remote = io.BytesIO(b"one\ntwo\nthree\n")
+
+    class RemoteFile:
+        def __getattr__(self, name):
+            async def method(*args):
+                return getattr(remote, name)(*args)
+
+            return method
+
+    async def open_remote(*args, **kwargs):
+        return RemoteFile()
+
+    monkeypatch.setattr(SFTPClient, "open", open_remote)
+    with fs.open("/a.txt", "r+b") as stream:
+        assert stream.readline() == b"one\n"
+        stream.write(b"TWO")
+        assert stream.readline() == b"\n"
+        assert stream.readline() == b"three\n"
+        assert remote.getvalue() == b"one\nTWO\nthree\n"
+
+        stream.seek(0)
+        assert stream.readline() == b"one\n"
+        stream.truncate()
+        assert remote.getvalue() == b"one\n"
+
+
+def test_readline_closed(fs, remote_dir):
+    path = remote_dir + "/a.txt"
+    fs.pipe_file(path, b"one\ntwo\n")
+    stream = fs.open(path, "rb")
+    assert stream.readline() == b"one\n"
+    stream.close()
+    for method in [stream.readline, stream.read, stream.tell]:
+        with pytest.raises(ValueError, match="closed file"):
+            method()
 
 
 def test_open_r_seek(fs, remote_dir):
