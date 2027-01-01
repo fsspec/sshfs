@@ -340,6 +340,7 @@ class SSHFileSystem(AsyncFileSystem):
                     rpath,
                     block_size=block_size,
                     progress_handler=as_progress_handler(callback),
+                    follow_symlinks=True,
                 )
             except (SFTPFailure, SFTPFileIsADirectory):
                 # fsspec's recursive get passes directories too

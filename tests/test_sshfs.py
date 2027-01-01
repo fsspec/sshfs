@@ -1063,6 +1063,18 @@ def test_get_recursive(fs, remote_dir, plain_remote_dir, tmp_path):
     assert (local / "empty").is_dir()
 
 
+def test_get_recursive_with_symlink_to_file(fs, plain_remote_dir, tmp_path):
+    remote = Path(plain_remote_dir)
+    (remote / "a.txt").write_bytes(b"a")
+    (remote / "link.txt").symlink_to("a.txt")
+    local = tmp_path / "local"
+
+    fs.get(f"{remote}/", f"{local}/", recursive=True)
+
+    assert not (local / "link.txt").is_symlink()
+    assert (local / "link.txt").read_bytes() == b"a"
+
+
 def test_concurrency_for_raw_commands(fs, remote_dir):
     with fs.open(remote_dir + "/cp_data", "wb") as stream:
         stream.write(b"hello!")
