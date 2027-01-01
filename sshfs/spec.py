@@ -324,6 +324,7 @@ class SSHFileSystem(AsyncFileSystem):
                 rpath,
                 block_size=block_size,
                 progress_handler=as_progress_handler(callback),
+                follow_symlinks=True,
             )
 
         await self._upload(rpath, put)
