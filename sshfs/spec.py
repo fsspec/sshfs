@@ -3,7 +3,6 @@ import errno
 import os
 import posixpath
 import stat
-import sys
 import weakref
 from contextlib import AsyncExitStack, suppress
 from datetime import UTC, datetime
@@ -571,13 +570,12 @@ class SSHFileSystem(AsyncFileSystem):
         range that content[start:end] would select."""
         path = self._strip_protocol(path)
         async with self._pool.get() as channel, channel.open(path, "rb") as f:
-            # Positions from the start of the file don't need its size
-            size = sys.maxsize
-            if end is None or min(start or 0, end) < 0:
-                size = (await f.stat()).size
-                if not size:
-                    # Files in /proc report no size, but can be read whole
-                    return (await f.read())[start:end]
+            # Limit the range to the file, since asyncssh reads in parallel:
+            # past the end of a growing file, it can return NUL bytes
+            size = (await f.stat()).size
+            if not size:
+                # Files in /proc report no size, but can be read whole
+                return (await f.read())[start:end]
 
             start, end, _ = slice(start, end).indices(size)
             return await f.read(end - start, start) if start < end else b""

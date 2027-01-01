@@ -14,6 +14,7 @@ from types import SimpleNamespace
 
 import asyncssh
 import fsspec
+import paramiko
 import pytest
 from asyncssh import OPEN_REQUEST_SESSION_FAILED, ChannelOpenError
 from asyncssh.sftp import (
@@ -1136,17 +1137,17 @@ def test_cat_file_range(fs, plain_remote_dir, start, end):
 
 
 @pytest.mark.parametrize(
-    "start, end, needs_size",
+    "start, end",
     [
-        (1000, 301_000, False),
-        (None, 300_000, False),
-        (200_000, None, True),
-        (-300_000, None, True),
-        (1000, -1000, True),
+        (1000, 301_000),
+        (None, 300_000),
+        (200_000, None),
+        (-300_000, None),
+        (1000, -1000),
     ],
 )
-def test_cat_file_range_requests(
-    fs, plain_remote_dir, monkeypatch, start, end, needs_size
+def test_cat_file_range_reads_only_the_range(
+    fs, plain_remote_dir, monkeypatch, start, end
 ):
     # Larger than one SFTP read, so the ranges take several requests
     content = secrets.token_bytes(500_000)
@@ -1154,9 +1155,7 @@ def test_cat_file_range_requests(
     path.write_bytes(content)
 
     bytes_read = 0
-    size_requests = 0
     original_read = SFTPClientFile.read
-    original_stat = SFTPClientFile.stat
 
     async def read(self, *args, **kwargs):
         nonlocal bytes_read
@@ -1164,22 +1163,32 @@ def test_cat_file_range_requests(
         bytes_read += len(data)
         return data
 
-    async def stat(self, *args, **kwargs):
-        nonlocal size_requests
-        size_requests += 1
-        return await original_stat(self, *args, **kwargs)
-
     monkeypatch.setattr(SFTPClientFile, "read", read)
-    monkeypatch.setattr(SFTPClientFile, "stat", stat)
 
     expected = content[start:end]
     # Compared outside the assert, since pytest's diff of them is huge
     matches = fs.cat_file(str(path), start=start, end=end) == expected
     assert matches
-
-    # Only the range is read, and the size is requested only if needed
     assert bytes_read == len(expected)
-    assert bool(size_requests) == needs_size
+
+
+def test_cat_file_range_past_end_of_growing_file(
+    fs, plain_remote_dir, monkeypatch
+):
+    path = Path(plain_remote_dir) / "a.log"
+    path.write_bytes(b"x" * 1000)
+    original_read = paramiko.SFTPHandle.read
+
+    def read(self, offset, length):
+        data = original_read(self, offset, length)
+        if offset > 1000 and path.stat().st_size == 1000:
+            # The file grows right after a read past its end
+            path.write_bytes(b"x" * 100_000)
+        return data
+
+    monkeypatch.setattr(paramiko.SFTPHandle, "read", read)
+    content = fs.cat_file(str(path), start=0, end=100_000)
+    assert content.count(b"x") == len(content)
 
 
 @pytest.mark.parametrize(
