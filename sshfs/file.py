@@ -10,6 +10,9 @@ from sshfs.utils import (
     wrap_exceptions,
 )
 
+# The most that readline() reads at once
+_MAX_READ_AHEAD = 32 * 2**20
+
 
 class SSHFile(io.IOBase):
     def __init__(
@@ -40,7 +43,6 @@ class SSHFile(io.IOBase):
 
         # What readline() has read ahead of the position of this file
         self._ahead = io.BytesIO()
-        self._ahead_len = 0
 
     def _determine_block_size(self, channel):
         # Use the limits reported by the server (limits@openssh.com) to
@@ -94,42 +96,42 @@ class SSHFile(io.IOBase):
 
     _close = _mirror_method("close")
 
+    def _unread(self):
+        return len(self._ahead.getbuffer()) - self._ahead.tell()
+
     def _drop_ahead(self):
         # Put the remote file back to the position of this one
-        ahead = self._ahead_len - self._ahead.tell()
-        if ahead:
-            self._seek(-ahead, io.SEEK_CUR)
+        if unread := self._unread():
+            self._seek(-unread, io.SEEK_CUR)
         self._ahead = io.BytesIO()
-        self._ahead_len = 0
 
     def readline(self, size=-1):
         # io.IOBase.readline() sends a request for every byte
         size = -1 if size is None else size
         line = self._ahead.readline(size)
         while len(line) != size and not line.endswith(b"\n"):
-            # One request at first, then twice as much as last time, up to what
-            # read() sends at once. Parallel requests stay before the end: in
-            # a file that is growing, those after it leave gaps of zeros.
+            # One request at first, then twice as much as last time
             block = self.blocksize // self.max_requests or READ_BLOCK_SIZE
             block = min(block, READ_BLOCK_SIZE)
-            ahead = min(2 * self._ahead_len, self.blocksize)
+            ahead = 2 * self._ahead.tell()
+            ahead = min(ahead, self.blocksize, _MAX_READ_AHEAD)
             if ahead > block:
+                # In a file that is growing, parallel requests after the end
+                # leave gaps of zeros
                 ahead = min(ahead, (self.size or 0) - self._tell())
             data = self._read(max(ahead, block))
+            self._ahead = io.BytesIO(data)
             if not data:
                 break
-            self._ahead = io.BytesIO(data)
-            self._ahead_len = len(data)
             line += self._ahead.readline(size - len(line))
         return line
 
     def read(self, size=-1):
-        ahead = self._ahead_len - self._ahead.tell()
         rest = b""
         if size is None or size < 0:
             rest = self._read()
-        elif size > ahead:
-            rest = self._read(size - ahead)
+        elif size > self._unread():
+            rest = self._read(size - self._unread())
         return self._ahead.read(size) + rest
 
     def seek(self, offset, whence=io.SEEK_SET):
@@ -137,7 +139,7 @@ class SSHFile(io.IOBase):
         return self._seek(offset, whence)
 
     def tell(self):
-        return self._tell() - self._ahead_len + self._ahead.tell()
+        return self._tell() - self._unread()
 
     def write(self, data):
         self._drop_ahead()

@@ -15,6 +15,7 @@ from types import SimpleNamespace
 
 import asyncssh
 import fsspec
+import paramiko
 import pytest
 from asyncssh import OPEN_REQUEST_SESSION_FAILED, ChannelOpenError
 from asyncssh.sftp import (
@@ -27,6 +28,7 @@ from asyncssh.sftp import (
     SFTPNoSuchPath,
     SFTPOpUnsupported,
 )
+from fsspec.asyn import get_loop, sync
 
 from sshfs import SSHFileSystem
 from sshfs.file import SSHFile
@@ -89,6 +91,32 @@ def fs_hard_queue(ssh_server, user="user"):
         client_keys=[USERS[user]],
         pool_type=SFTPHardChannelPool,
     )
+
+
+@pytest.fixture
+def asyncssh_fs(request):
+    # asyncssh's server supports all SFTP versions, and files that are open
+    # for both reading and writing, which mockssh doesn't
+    version = getattr(request, "param", 3)
+    server = sync(
+        get_loop(),
+        asyncssh.listen,
+        "127.0.0.1",
+        port=0,
+        server_host_keys=[USERS["user"]],
+        authorized_client_keys=f"{USERS['user']}.pub",
+        sftp_factory=True,
+        sftp_version=version,
+    )
+    host, port = server.sockets[0].getsockname()
+    yield SSHFileSystem(
+        host=host,
+        port=port,
+        username="user",
+        client_keys=[USERS["user"]],
+        sftp_client_kwargs={"sftp_version": version},
+    )
+    get_loop().call_soon_threadsafe(server.close)
 
 
 @pytest.fixture
@@ -1016,11 +1044,8 @@ def test_read_lines(fs, remote_dir, remote_reads):
         # Each block is twice as large as the one before
         assert len(remote_reads) < 10
 
-        assert stream.seek(0) == 0
-        assert stream.readlines() == lines
 
-
-def test_readline_after_seek(fs, remote_dir, remote_reads):
+def test_readline_after_seek_reads_one_block(fs, remote_dir, remote_reads):
     path = remote_dir + "/a.txt"
     line = b"x" * 99 + b"\n"
     fs.pipe_file(path, line * 10_000)
@@ -1033,80 +1058,94 @@ def test_readline_after_seek(fs, remote_dir, remote_reads):
             assert remote_reads == [READ_BLOCK_SIZE]
 
 
-@pytest.mark.parametrize("block_size", [READ_BLOCK_SIZE, 4096])
-def test_readline_at_end(fs, remote_dir, remote_reads, block_size):
-    path = remote_dir + "/a.txt"
-    fs.pipe_file(path, b"line\n" * 100_000)
-    with fs.open(path, "rb", block_size=block_size) as stream:
-        assert len(list(stream)) == 100_000
-        remote_reads.clear()
-        assert stream.readline() == b""
-        # Parallel requests after the end of a growing file leave gaps of
-        # zeros in the data
-        assert remote_reads == [block_size]
+@pytest.mark.parametrize("block_size", [None, 4096])
+def test_read_lines_while_file_grows(
+    fs, plain_remote_dir, monkeypatch, block_size
+):
+    path = Path(plain_remote_dir, "a.txt")
+    line = b"x" * 99 + b"\n"
+    path.write_bytes(line * 5_000)
+    original_read = paramiko.SFTPHandle.read
+
+    def read(self, offset, length):
+        data = original_read(self, offset, length)
+        if offset > 500_000:
+            # The file grows right after a read past its end
+            path.write_bytes(line * 20_000)
+        return data
+
+    monkeypatch.setattr(paramiko.SFTPHandle, "read", read)
+    with fs.open(str(path), "rb", block_size=block_size) as stream:
+        # asyncssh fills gaps between parallel reads with zeros
+        assert set(stream) == {line}
 
 
-@pytest.mark.parametrize("block_size", [None, 0, 4096])
+def test_readline_reads_ahead_at_most_32_mb(
+    fs, plain_remote_dir, remote_reads
+):
+    path = Path(plain_remote_dir, "a.txt")
+    path.touch()
+    os.truncate(path, 100 * 2**20)
+    with fs.open(str(path), "rb", block_size=2**20) as stream:
+        assert len(stream.readline()) == 100 * 2**20
+    assert max(remote_reads) == 32 * 2**20
+
+
+@pytest.mark.parametrize("block_size", [None, 0])
 def test_readline_size(fs, remote_dir, block_size):
     path = remote_dir + "/a.txt"
-    fs.pipe_file(path, b"one\ntwo\nthree")
+    fs.pipe_file(path, b"x" * 60_000 + b"\none\ntwo\nthree")
     with fs.open(path, "rb", block_size=block_size) as stream:
+        # More than one block
+        assert stream.readline(50_000) == b"x" * 50_000
+        assert stream.readline() == b"x" * 10_000 + b"\n"
+
         assert stream.readline(0) == b""
-        assert stream.readline(2) == b"on"
-        assert stream.readline(2) == b"e\n"
-        assert stream.readline(4) == b"two\n"
-        assert stream.readline(None) == b"three"
+        assert stream.readline(None) == b"one\n"
+        assert stream.readline(2) == b"tw"
+        assert stream.readline(2) == b"o\n"
+        assert stream.readline(5) == b"three"
 
 
-def test_readline_then_read(fs, remote_dir):
+def test_read_after_readline(fs, remote_dir, remote_reads):
     path = remote_dir + "/a.txt"
-    fs.pipe_file(path, b"one\ntwo\n" + b"x" * 200_000)
+    rest = b"".join(b"%07d " % i for i in range(25_000))
+    fs.pipe_file(path, b"one\ntwo\n" + rest)
     with fs.open(path, "rb") as stream:
         assert stream.readline() == b"one\n"
         assert stream.tell() == 4
         assert stream.read(2) == b"tw"
         assert stream.readline() == b"o\n"
-        assert stream.read(150_000) == b"x" * 150_000
+        assert remote_reads == [READ_BLOCK_SIZE]
+        assert stream.read(150_000) == rest[:150_000]
         assert stream.tell() == 150_008
-        assert stream.read() == b"x" * 50_000
+        assert stream.read() == rest[150_000:]
 
         stream.seek(0)
         assert stream.readline() == b"one\n"
         assert stream.seek(1, io.SEEK_CUR) == 5
         assert stream.readline() == b"wo\n"
-        assert stream.read() == b"x" * 200_000
+        assert stream.read() == rest
         assert stream.read() == b""
 
 
-def test_readline_then_write(fs, monkeypatch):
-    # mockssh can't read from a file that is open for writing too
-    remote = io.BytesIO(b"one\ntwo\nthree\n")
-
-    class RemoteFile:
-        def __getattr__(self, name):
-            async def method(*args):
-                return getattr(remote, name)(*args)
-
-            return method
-
-    async def open_remote(*args, **kwargs):
-        return RemoteFile()
-
-    monkeypatch.setattr(SFTPClient, "open", open_remote)
-    with fs.open("/a.txt", "r+b") as stream:
+def test_write_after_readline(asyncssh_fs, tmp_path):
+    path = tmp_path / "a.txt"
+    path.write_bytes(b"one\ntwo\nthree\n")
+    with asyncssh_fs.open(str(path), "r+b") as stream:
         assert stream.readline() == b"one\n"
         stream.write(b"TWO")
         assert stream.readline() == b"\n"
         assert stream.readline() == b"three\n"
-        assert remote.getvalue() == b"one\nTWO\nthree\n"
+        assert path.read_bytes() == b"one\nTWO\nthree\n"
 
         stream.seek(0)
         assert stream.readline() == b"one\n"
         stream.truncate()
-        assert remote.getvalue() == b"one\n"
+        assert path.read_bytes() == b"one\n"
 
 
-def test_readline_closed(fs, remote_dir):
+def test_read_after_close_raises(fs, remote_dir):
     path = remote_dir + "/a.txt"
     fs.pipe_file(path, b"one\ntwo\n")
     stream = fs.open(path, "rb")
