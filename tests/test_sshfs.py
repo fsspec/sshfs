@@ -974,10 +974,24 @@ def test_read_lines(fs, remote_dir, remote_reads):
         assert stream.readlines() == lines
 
 
-def test_readline_size(fs, remote_dir):
+def test_readline_after_seek(fs, remote_dir, remote_reads):
+    path = remote_dir + "/a.txt"
+    line = b"x" * 99 + b"\n"
+    fs.pipe_file(path, line * 10_000)
+    with fs.open(path, "rb") as stream:
+        for offset in [500_000, 700_000, 600_000]:
+            remote_reads.clear()
+            stream.seek(offset)
+            assert stream.readline() == line
+            # A binary search does not download more for every line
+            assert remote_reads == [READ_BLOCK_SIZE]
+
+
+@pytest.mark.parametrize("block_size", [None, 0, 4096])
+def test_readline_size(fs, remote_dir, block_size):
     path = remote_dir + "/a.txt"
     fs.pipe_file(path, b"one\ntwo\nthree")
-    with fs.open(path, "rb") as stream:
+    with fs.open(path, "rb", block_size=block_size) as stream:
         assert stream.readline(0) == b""
         assert stream.readline(2) == b"on"
         assert stream.readline(2) == b"e\n"
