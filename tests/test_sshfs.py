@@ -253,7 +253,7 @@ def test_find_types_by_sftp_version(tmp_path, version):
     )
     fs = SSHFileSystem(
         host="127.0.0.1",
-        port=server.get_port(),
+        port=server.sockets[0].getsockname()[1],
         username="user",
         client_keys=[USERS["user"]],
         sftp_client_kwargs={"sftp_version": version},
