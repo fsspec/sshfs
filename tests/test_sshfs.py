@@ -4,6 +4,7 @@ import posixpath
 import secrets
 import shutil
 import stat
+import time
 import warnings
 from concurrent import futures
 from contextlib import asynccontextmanager
@@ -1145,6 +1146,15 @@ def test_put_file_create(fs, remote_dir, tmp_path):
     assert fs.cat_file(path) == b"second"
 
 
+def test_put_file_create_from_symlink(fs, plain_remote_dir, tmp_path):
+    (tmp_path / "local.txt").write_bytes(b"data")
+    link = tmp_path / "link.txt"
+    link.symlink_to("local.txt")
+    path = plain_remote_dir + "/file.txt"
+    fs.put_file(str(link), path, mode="create")
+    assert fs.cat_file(path) == b"data"
+
+
 def test_create_existing_directory(fs, plain_remote_dir, tmp_path):
     local = tmp_path / "local.txt"
     local.write_bytes(b"data")
@@ -1177,7 +1187,13 @@ def test_pipe_create_with_one_existing_file(fs, plain_remote_dir):
     # The error cancels the other uploads, and none of them is left half done
     assert (remote_dir / "10").read_bytes() == b"old"
     (remote_dir / "10").unlink()
-    assert {path.read_bytes() for path in remote_dir.iterdir()} <= {b"data"}
+    # Older fsspec versions don't wait for the other uploads
+    for _ in range(100):
+        contents = {path.read_bytes() for path in remote_dir.iterdir()}
+        if contents <= {b"data"}:
+            break
+        time.sleep(0.05)
+    assert contents <= {b"data"}
 
 
 def test_pipe_file_existing_directory(fs, plain_remote_dir, makedirs_calls):

@@ -326,6 +326,7 @@ class SSHFileSystem(AsyncFileSystem):
                 rpath,
                 block_size=block_size,
                 progress_handler=as_progress_handler(callback),
+                follow_symlinks=True,
             )
 
         await self._upload(rpath, put, mode)
@@ -605,7 +606,8 @@ class SSHFileSystem(AsyncFileSystem):
 
     async def _upload_new(self, path, upload, channel):
         """Run upload(channel) only if path doesn't exist yet. If it fails,
-        delete the file, so that the upload can be tried again."""
+        delete the file, so that the upload can be tried again. This also
+        deletes a file that another program has put there since."""
         # Shielded, because the server can create the file even if the
         # request is cancelled
         create = asyncio.ensure_future(self._create(channel, path))
