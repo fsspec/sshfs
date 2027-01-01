@@ -1182,6 +1182,29 @@ def test_cat_file_range_requests(
     assert bool(size_requests) == needs_size
 
 
+@pytest.mark.parametrize(
+    "start, end", [(0, None), (3, None), (-4, None), (3, -4)]
+)
+def test_cat_file_range_without_size(
+    fs, plain_remote_dir, monkeypatch, start, end
+):
+    original_stat = SFTPClientFile.stat
+
+    async def stat(self, *args, **kwargs):
+        # The size that servers report for files in /proc
+        attrs = await original_stat(self, *args, **kwargs)
+        attrs.size = 0
+        return attrs
+
+    path = Path(plain_remote_dir) / "a.txt"
+    path.write_bytes(b"0123456789")
+    monkeypatch.setattr(SFTPClientFile, "stat", stat)
+
+    # Empty before asyncssh 2.26, which reads such files until their end
+    content = fs.cat_file(str(path))
+    assert fs.cat_file(str(path), start=start, end=end) == content[start:end]
+
+
 def test_cat_file_range_missing_file(fs, plain_remote_dir):
     with pytest.raises(FileNotFoundError):
         fs.cat_file(plain_remote_dir + "/missing.txt", start=0, end=5)
