@@ -1154,11 +1154,30 @@ def test_create_existing_directory(fs, plain_remote_dir, tmp_path):
         fs.put_file(str(local), plain_remote_dir, mode="create")
 
 
-def test_put_file_create_missing_local_file(fs, plain_remote_dir, tmp_path):
+def test_put_file_create_after_failed_upload(fs, plain_remote_dir, tmp_path):
     path = plain_remote_dir + "/file.txt"
-    with pytest.raises(FileNotFoundError):
-        fs.put_file(str(tmp_path / "missing"), path, mode="create")
-    assert not fs.exists(path)
+    local = tmp_path / "local"
+    local.mkdir()
+    with pytest.raises(SFTPFailure):
+        fs.put_file(str(local), path, mode="create")
+
+    local.rmdir()
+    local.write_bytes(b"data")
+    fs.put_file(str(local), path, mode="create")
+    assert fs.cat_file(path) == b"data"
+
+
+def test_pipe_create_with_one_existing_file(fs, plain_remote_dir):
+    remote_dir = Path(plain_remote_dir)
+    (remote_dir / "10").write_bytes(b"old")
+    files = {f"{remote_dir}/{i}": b"data" for i in range(20)}
+    with pytest.raises(FileExistsError):
+        fs.pipe(files, mode="create")
+
+    # The error cancels the other uploads, and none of them is left half done
+    assert (remote_dir / "10").read_bytes() == b"old"
+    (remote_dir / "10").unlink()
+    assert {path.read_bytes() for path in remote_dir.iterdir()} <= {b"data"}
 
 
 def test_pipe_file_existing_directory(fs, plain_remote_dir, makedirs_calls):

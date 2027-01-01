@@ -6,6 +6,7 @@ import stat
 import weakref
 from contextlib import AsyncExitStack, suppress
 from datetime import UTC, datetime
+from functools import partial
 from glob import has_magic
 
 import asyncssh
@@ -318,13 +319,8 @@ class SSHFileSystem(AsyncFileSystem):
         **kwargs,
     ):
         rpath = self._strip_protocol(rpath)
-        if mode == "create":
-            # Don't leave an empty remote file when there's nothing to upload
-            os.stat(lpath)
 
         async def put(channel):
-            if mode == "create":
-                await self._create(channel, rpath)
             await channel.put(
                 lpath,
                 rpath,
@@ -332,7 +328,7 @@ class SSHFileSystem(AsyncFileSystem):
                 progress_handler=as_progress_handler(callback),
             )
 
-        await self._upload(rpath, put)
+        await self._upload(rpath, put, mode)
 
     @wrap_exceptions
     async def _get_file(
@@ -586,14 +582,12 @@ class SSHFileSystem(AsyncFileSystem):
         path = self._strip_protocol(path)
 
         async def pipe(channel):
-            if mode == "create":
-                await self._create(channel, path)
             async with channel.open(path, "wb") as f:
                 for i in range(0, len(data), chunksize):
                     chunk = data[i : i + chunksize]
                     await f.write(chunk)
 
-        await self._upload(path, pipe)
+        await self._upload(path, pipe, mode)
         self.invalidate_cache(path)
 
     async def _create(self, channel, path):
@@ -609,9 +603,27 @@ class SSHFileSystem(AsyncFileSystem):
                 errno.EEXIST, os.strerror(errno.EEXIST), path
             ) from exc
 
-    async def _upload(self, path, upload):
+    async def _upload_new(self, path, upload, channel):
+        """Run upload(channel) only if path doesn't exist yet. If it fails,
+        delete the file, so that the upload can be tried again."""
+        # Shielded, because the server can create the file even if the
+        # request is cancelled
+        create = asyncio.ensure_future(self._create(channel, path))
+        try:
+            await asyncio.shield(create)
+            await upload(channel)
+        except BaseException:
+            with suppress(Exception):
+                # Raises if the file isn't ours to delete
+                await create
+                await channel.unlink(path)
+            raise
+
+    async def _upload(self, path, upload, mode):
         """Run upload(channel), creating the parent directories of path
         only if it fails because they're missing."""
+        if mode == "create":
+            upload = partial(self._upload_new, path, upload)
         try:
             async with self._pool.get() as channel:
                 return await upload(channel)
