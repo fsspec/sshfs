@@ -1,6 +1,10 @@
 import io
 
-from asyncssh.sftp import _MAX_SFTP_REQUESTS
+from asyncssh.sftp import (
+    _MAX_SFTP_REQUESTS,
+    SFTPFailure,
+    SFTPFileAlreadyExists,
+)
 from fsspec.asyn import sync
 
 from sshfs.utils import (
@@ -73,12 +77,18 @@ class SSHFile(io.IOBase):
                 self.blocksize = (
                     self._determine_block_size(channel) * self.max_requests
                 )
-            return await channel.open(
-                self.path,
-                self.mode,
-                block_size=self.blocksize // self.max_requests,
-                max_requests=self.max_requests,
-            )
+            try:
+                return await channel.open(
+                    self.path,
+                    self.mode,
+                    block_size=self.blocksize // self.max_requests,
+                    max_requests=self.max_requests,
+                )
+            except SFTPFailure as exc:
+                # SFTP v3 has no error code for a file that exists
+                if "x" in self.mode and await channel.lexists(self.path):
+                    raise SFTPFileAlreadyExists(exc.reason) from exc
+                raise
 
     read = _mirror_method("read")
     seek = _mirror_method("seek")

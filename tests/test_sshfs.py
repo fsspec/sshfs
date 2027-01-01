@@ -946,6 +946,15 @@ def test_open_x(fs, remote_dir, mode, data):
     assert fs.cat_file(path) == b"data"
 
 
+@pytest.mark.parametrize("mode", ["x", "xb"])
+def test_open_x_existing_file(fs, remote_dir, mode):
+    path = remote_dir + "/a.txt"
+    fs.pipe_file(path, b"data")
+    with pytest.raises(FileExistsError):
+        fs.open(path, mode)
+    assert fs.cat_file(path) == b"data"
+
+
 def test_open_rw(fs, remote_dir):
     data = b"dvc.org"
 
