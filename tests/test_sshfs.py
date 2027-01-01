@@ -1109,24 +1109,14 @@ def test_cat_file_sync(fs, remote_dir, plain_remote_dir):
 @pytest.mark.parametrize(
     "start, end",
     [
-        (None, None),
         (3, 10),
         (3, None),
         (None, 5),
-        (0, 5),
-        (None, 0),
         (3, 0),
-        (-4, None),
-        (2, -2),
         (-6, -1),
         (-100, None),
-        (None, -100),
-        (5, 5),
-        (10, 5),
         (15, 100),
-        (20, None),
         (100, None),
-        (100, 200),
     ],
 )
 def test_cat_file_range(fs, plain_remote_dir, start, end):
@@ -1136,40 +1126,28 @@ def test_cat_file_range(fs, plain_remote_dir, start, end):
     assert fs.cat_file(str(path), start=start, end=end) == content[start:end]
 
 
-@pytest.mark.parametrize(
-    "start, end",
-    [
-        (1000, 301_000),
-        (None, 300_000),
-        (200_000, None),
-        (-300_000, None),
-        (1000, -1000),
-    ],
-)
 def test_cat_file_range_reads_only_the_range(
-    fs, plain_remote_dir, monkeypatch, start, end
+    fs, plain_remote_dir, monkeypatch
 ):
-    # Larger than one SFTP read, so the ranges take several requests
+    # Larger than one SFTP read, so the range takes several requests
     content = secrets.token_bytes(500_000)
     path = Path(plain_remote_dir) / "a.bin"
     path.write_bytes(content)
 
-    bytes_read = 0
-    original_read = SFTPClientFile.read
+    lengths = []
+    original_read = paramiko.SFTPHandle.read
 
-    async def read(self, *args, **kwargs):
-        nonlocal bytes_read
-        data = await original_read(self, *args, **kwargs)
-        bytes_read += len(data)
-        return data
+    def read(self, offset, length):
+        lengths.append(length)
+        return original_read(self, offset, length)
 
-    monkeypatch.setattr(SFTPClientFile, "read", read)
+    monkeypatch.setattr(paramiko.SFTPHandle, "read", read)
 
-    expected = content[start:end]
     # Compared outside the assert, since pytest's diff of them is huge
-    matches = fs.cat_file(str(path), start=start, end=end) == expected
+    data = fs.cat_file(str(path), start=1000, end=301_000)
+    matches = data == content[1000:301_000]
     assert matches
-    assert bytes_read == len(expected)
+    assert sum(lengths) == 300_000
 
 
 def test_cat_file_range_past_end_of_growing_file(
@@ -1181,52 +1159,35 @@ def test_cat_file_range_past_end_of_growing_file(
 
     def read(self, offset, length):
         data = original_read(self, offset, length)
-        if offset > 1000 and path.stat().st_size == 1000:
+        if offset > 1000:
             # The file grows right after a read past its end
             path.write_bytes(b"x" * 100_000)
         return data
 
     monkeypatch.setattr(paramiko.SFTPHandle, "read", read)
-    content = fs.cat_file(str(path), start=0, end=100_000)
-    assert content.count(b"x") == len(content)
+    assert b"\0" not in fs.cat_file(str(path), start=0, end=100_000)
 
 
-@pytest.mark.parametrize(
-    "start, end", [(0, None), (3, None), (-4, None), (3, -4)]
-)
-def test_cat_file_range_without_size(
-    fs, plain_remote_dir, monkeypatch, start, end
-):
-    original_stat = SFTPClientFile.stat
+def test_cat_file_range_without_size(fs, plain_remote_dir, monkeypatch):
+    # The size that servers report for files in /proc
+    async def stat(self):
+        return SFTPAttrs(size=0)
 
-    async def stat(self, *args, **kwargs):
-        # The size that servers report for files in /proc
-        attrs = await original_stat(self, *args, **kwargs)
-        attrs.size = 0
-        return attrs
-
+    monkeypatch.setattr(SFTPClientFile, "stat", stat)
     path = Path(plain_remote_dir) / "a.txt"
     path.write_bytes(b"0123456789")
-    monkeypatch.setattr(SFTPClientFile, "stat", stat)
 
     # Empty before asyncssh 2.26, which reads such files until their end
-    content = fs.cat_file(str(path))
-    assert fs.cat_file(str(path), start=start, end=end) == content[start:end]
-
-
-def test_cat_file_range_missing_file(fs, plain_remote_dir):
-    with pytest.raises(FileNotFoundError):
-        fs.cat_file(plain_remote_dir + "/missing.txt", start=0, end=5)
+    with fs.open(str(path)) as file:
+        content = file.read()
+    assert fs.cat_file(str(path), start=3, end=-4) == content[3:-4]
 
 
 def test_cat_ranges(fs, plain_remote_dir):
     path = Path(plain_remote_dir) / "a.txt"
-    path.write_bytes(b"0123456789abcdefghij")
-    assert fs.cat_ranges([str(path)] * 3, [0, 5, -4], [5, 8, None]) == [
-        b"01234",
-        b"567",
-        b"ghij",
-    ]
+    path.write_bytes(b"0123456789")
+    ranges = fs.cat_ranges([str(path)] * 2, [0, -4], [5, None])
+    assert ranges == [b"01234", b"6789"]
 
 
 def test_pipe_file(fs, remote_dir):

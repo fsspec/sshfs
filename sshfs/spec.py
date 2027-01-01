@@ -566,17 +566,15 @@ class SSHFileSystem(AsyncFileSystem):
 
     @wrap_exceptions
     async def _cat_file(self, path, start=None, end=None, **kwargs):
-        """Asynchronously fetch the contents of a file, or of the byte
-        range that content[start:end] would select."""
+        """Asynchronously fetch the bytes content[start:end] of a file"""
         path = self._strip_protocol(path)
         async with self._pool.get() as channel, channel.open(path, "rb") as f:
-            # Limit the range to the file, since asyncssh reads in parallel:
-            # past the end of a growing file, it can return NUL bytes
             size = (await f.stat()).size
             if not size:
                 # Files in /proc report no size, but can be read whole
                 return (await f.read())[start:end]
 
+            # Reads past the end of a growing file can return NUL bytes
             start, end, _ = slice(start, end).indices(size)
             return await f.read(end - start, start) if start < end else b""
 
