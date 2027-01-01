@@ -314,11 +314,17 @@ class SSHFileSystem(AsyncFileSystem):
         rpath,
         block_size=WRITE_BLOCK_SIZE,
         callback=None,
+        mode="overwrite",
         **kwargs,
     ):
         rpath = self._strip_protocol(rpath)
+        if mode == "create":
+            # Don't leave an empty remote file when there's nothing to upload
+            os.stat(lpath)
 
         async def put(channel):
+            if mode == "create":
+                await self._create(channel, rpath)
             await channel.put(
                 lpath,
                 rpath,
@@ -573,11 +579,15 @@ class SSHFileSystem(AsyncFileSystem):
                 return await f.read()
 
     @wrap_exceptions
-    async def _pipe_file(self, path, data, chunksize=50 * 2**20, **kwargs):
+    async def _pipe_file(
+        self, path, data, chunksize=50 * 2**20, mode="overwrite", **kwargs
+    ):
         """Asynchronously writes the given data to a remote file in chunks."""
         path = self._strip_protocol(path)
 
         async def pipe(channel):
+            if mode == "create":
+                await self._create(channel, path)
             async with channel.open(path, "wb") as f:
                 for i in range(0, len(data), chunksize):
                     chunk = data[i : i + chunksize]
@@ -585,6 +595,19 @@ class SSHFileSystem(AsyncFileSystem):
 
         await self._upload(path, pipe)
         self.invalidate_cache(path)
+
+    async def _create(self, channel, path):
+        """Create an empty file, which no one else can do at the same time."""
+        try:
+            async with channel.open(path, "xb"):
+                pass
+        except SFTPFailure as exc:
+            # All that SFTP v3 servers say of a file that exists
+            if not await channel.lexists(path):
+                raise
+            raise FileExistsError(
+                errno.EEXIST, os.strerror(errno.EEXIST), path
+            ) from exc
 
     async def _upload(self, path, upload):
         """Run upload(channel), creating the parent directories of path

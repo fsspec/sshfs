@@ -1116,6 +1116,51 @@ def test_pipe_file(fs, remote_dir):
         ), "The data read from the file does not match the data written."
 
 
+def test_pipe_file_create(fs, remote_dir):
+    path = remote_dir + "/new/file.txt"
+    fs.pipe_file(path, b"first", mode="create")
+    assert fs.cat_file(path) == b"first"
+
+    with pytest.raises(FileExistsError):
+        fs.pipe_file(path, b"second", mode="create")
+    assert fs.cat_file(path) == b"first"
+
+    fs.pipe_file(path, b"third")
+    assert fs.cat_file(path) == b"third"
+
+
+def test_put_file_create(fs, remote_dir, tmp_path):
+    local = tmp_path / "local.txt"
+    path = remote_dir + "/new/file.txt"
+    local.write_bytes(b"first")
+    fs.put_file(str(local), path, mode="create")
+    assert fs.cat_file(path) == b"first"
+
+    local.write_bytes(b"second")
+    with pytest.raises(FileExistsError):
+        fs.put_file(str(local), path, mode="create")
+    assert fs.cat_file(path) == b"first"
+
+    fs.put_file(str(local), path)
+    assert fs.cat_file(path) == b"second"
+
+
+def test_create_existing_directory(fs, plain_remote_dir, tmp_path):
+    local = tmp_path / "local.txt"
+    local.write_bytes(b"data")
+    with pytest.raises(FileExistsError):
+        fs.pipe_file(plain_remote_dir, b"data", mode="create")
+    with pytest.raises(FileExistsError):
+        fs.put_file(str(local), plain_remote_dir, mode="create")
+
+
+def test_put_file_create_missing_local_file(fs, plain_remote_dir, tmp_path):
+    path = plain_remote_dir + "/file.txt"
+    with pytest.raises(FileNotFoundError):
+        fs.put_file(str(tmp_path / "missing"), path, mode="create")
+    assert not fs.exists(path)
+
+
 def test_pipe_file_existing_directory(fs, plain_remote_dir, makedirs_calls):
     fs.pipe_file(plain_remote_dir + "/a.txt", b"data")
     assert makedirs_calls == []
