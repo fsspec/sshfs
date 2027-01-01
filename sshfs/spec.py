@@ -1,10 +1,12 @@
 import asyncio
+import errno
 import os
 import posixpath
 import stat
 import weakref
 from contextlib import AsyncExitStack, suppress
 from datetime import UTC, datetime
+from glob import has_magic
 
 import asyncssh
 from asyncssh.sftp import (
@@ -380,7 +382,9 @@ class SSHFileSystem(AsyncFileSystem):
     ):
         path = self._strip_protocol(path)
         if create_parents:
-            return await self._makedirs(path, exist_ok=True)
+            return await self._makedirs(
+                path, exist_ok=True, permissions=permissions
+            )
 
         attrs = asyncssh.SFTPAttrs(permissions=permissions)
         async with self._pool.get() as channel:
@@ -428,14 +432,45 @@ class SSHFileSystem(AsyncFileSystem):
 
     rmdir = sync_wrapper(_rmdir)
 
+    async def _rm_targets(self, path, recursive):
+        """Return {path: is_dir} for everything that rm(path) deletes."""
+        # An existing "photo[1].jpg" is a file name, not a pattern
+        if (
+            isinstance(path, bytes)
+            or not has_magic(path)
+            or await self._exists(path)
+        ):
+            return {path: await self._isdir(path)}
+
+        matches = await self._glob(path, detail=True)
+        if not matches:
+            raise FileNotFoundError(
+                errno.ENOENT, os.strerror(errno.ENOENT), path
+            )
+
+        targets = {}
+        trees = ()
+        for name, info in matches.items():
+            # rmtree deletes what is inside a matched directory
+            if name.startswith(trees):
+                continue
+            targets[name] = info["type"] == "directory"
+            if recursive and targets[name]:
+                trees += (name + "/",)
+        return targets
+
     async def _rm(self, path, recursive=False, **kwargs):
         path = self._strip_protocol(path)
         if isinstance(path, (str, bytes)):
             path = [path]
 
-        coros = []
+        targets = {}
         for sub_path in path:
-            if await self._isdir(sub_path):
+            targets.update(await self._rm_targets(sub_path, recursive))
+
+        coros = []
+        for sub_path, is_dir in targets.items():
+            if is_dir:
                 coro = self._rmdir(sub_path, recursive, **kwargs)
             else:
                 coro = self._rm_file(sub_path)

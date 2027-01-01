@@ -3,6 +3,7 @@ import os
 import posixpath
 import secrets
 import shutil
+import stat
 import warnings
 from concurrent import futures
 from contextlib import asynccontextmanager
@@ -376,6 +377,47 @@ def test_rm(fs, remote_dir):
     assert not fs.exists(remote_dir + "/dir")
 
 
+def test_rm_glob(fs, remote_dir, plain_remote_dir):
+    for name in ["a.txt", "b.txt", "c.csv"]:
+        fs.touch(remote_dir + "/" + name)
+    fs.mkdir(remote_dir + "/dir.txt")
+    fs.touch(remote_dir + "/dir.txt/d")
+
+    fs.rm(remote_dir + "/*.txt", recursive=True)
+    assert os.listdir(plain_remote_dir) == ["c.csv"]
+
+    with pytest.raises(FileNotFoundError):
+        fs.rm(remote_dir + "/*.txt")
+
+
+def test_rm_existing_name_with_glob_characters(
+    fs, remote_dir, plain_remote_dir
+):
+    fs.touch(remote_dir + "/photo[1].jpg")
+    fs.touch(remote_dir + "/photo1.jpg")
+
+    fs.rm(remote_dir + "/photo[1].jpg")
+    assert os.listdir(plain_remote_dir) == ["photo1.jpg"]
+
+
+def test_rm_recursive_glob_with_nested_matches(
+    fs, remote_dir, plain_remote_dir
+):
+    fs.makedirs(remote_dir + "/dir/sub")
+    fs.touch(remote_dir + "/dir/a")
+    fs.touch(remote_dir + "/dir/sub/b")
+
+    fs.rm(remote_dir + "/dir/**", recursive=True)
+    assert os.listdir(plain_remote_dir) == []
+
+
+def test_rm_overlapping_paths(fs, remote_dir, plain_remote_dir):
+    fs.touch(remote_dir + "/a.txt")
+
+    fs.rm([remote_dir + "/*.txt", remote_dir + "/a.txt"])
+    assert os.listdir(plain_remote_dir) == []
+
+
 def test_rmdir_removes_directory(fs, remote_dir):
     path = remote_dir + "/empty"
     fs.mkdir(path)
@@ -737,6 +779,13 @@ def test_mkdir(fs, remote_dir):
 
     fs.mkdir(remote_dir + "dir/sub", create_parents=False)
     assert fs.isdir(remote_dir + "dir/sub")
+
+
+@pytest.mark.parametrize("create_parents", [True, False])
+def test_mkdir_permissions(fs, remote_dir, create_parents):
+    path = remote_dir + "private"
+    fs.mkdir(path, create_parents=create_parents, permissions=0o700)
+    assert stat.S_IMODE(fs.info(path)["permissions"]) == 0o700
 
 
 def test_makedirs(fs, remote_dir):
