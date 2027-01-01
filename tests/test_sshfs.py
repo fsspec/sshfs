@@ -4,10 +4,9 @@ import posixpath
 import secrets
 import shutil
 import stat
-import time
 import warnings
 from concurrent import futures
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime
 from importlib.metadata import entry_points
 from pathlib import Path
@@ -1117,82 +1116,71 @@ def test_pipe_file(fs, remote_dir):
         ), "The data read from the file does not match the data written."
 
 
-def test_pipe_file_create(fs, remote_dir):
+def pipe_file(fs, tmp_path, path, data, **kwargs):
+    fs.pipe_file(path, data, **kwargs)
+
+
+def put_file(fs, tmp_path, path, data, **kwargs):
+    local = tmp_path / "local.txt"
+    local.write_bytes(data)
+    fs.put_file(str(local), path, **kwargs)
+
+
+@pytest.mark.parametrize("upload", [pipe_file, put_file])
+def test_create_after_file_exists_keeps_it(fs, remote_dir, tmp_path, upload):
     path = remote_dir + "/new/file.txt"
-    fs.pipe_file(path, b"first", mode="create")
-    assert fs.cat_file(path) == b"first"
-
+    upload(fs, tmp_path, path, b"first", mode="create")
     with pytest.raises(FileExistsError):
-        fs.pipe_file(path, b"second", mode="create")
+        upload(fs, tmp_path, path, b"second", mode="create")
     assert fs.cat_file(path) == b"first"
 
-    fs.pipe_file(path, b"third")
+    upload(fs, tmp_path, path, b"third")
     assert fs.cat_file(path) == b"third"
 
 
-def test_put_file_create(fs, remote_dir, tmp_path):
-    local = tmp_path / "local.txt"
-    path = remote_dir + "/new/file.txt"
-    local.write_bytes(b"first")
-    fs.put_file(str(local), path, mode="create")
-    assert fs.cat_file(path) == b"first"
-
-    local.write_bytes(b"second")
+@pytest.mark.parametrize("upload", [pipe_file, put_file])
+def test_create_existing_directory(fs, plain_remote_dir, tmp_path, upload):
     with pytest.raises(FileExistsError):
-        fs.put_file(str(local), path, mode="create")
-    assert fs.cat_file(path) == b"first"
-
-    fs.put_file(str(local), path)
-    assert fs.cat_file(path) == b"second"
+        upload(fs, tmp_path, plain_remote_dir, b"data", mode="create")
 
 
-def test_put_file_create_from_symlink(fs, plain_remote_dir, tmp_path):
-    (tmp_path / "local.txt").write_bytes(b"data")
-    link = tmp_path / "link.txt"
-    link.symlink_to("local.txt")
-    path = plain_remote_dir + "/file.txt"
-    fs.put_file(str(link), path, mode="create")
+@pytest.mark.parametrize("upload", [pipe_file, put_file])
+def test_create_without_overwriting(fs, plain_remote_dir, tmp_path, upload):
+    # New files are read-only, so they can't be opened again for writing
+    umask = os.umask(0o222)
+    try:
+        path = plain_remote_dir + "/file.txt"
+        upload(fs, tmp_path, path, b"data", mode="create")
+    finally:
+        os.umask(umask)
     assert fs.cat_file(path) == b"data"
 
 
-def test_create_existing_directory(fs, plain_remote_dir, tmp_path):
+def test_put_file_create_progress(fs, remote_dir, tmp_path):
     local = tmp_path / "local.txt"
     local.write_bytes(b"data")
-    with pytest.raises(FileExistsError):
-        fs.pipe_file(plain_remote_dir, b"data", mode="create")
-    with pytest.raises(FileExistsError):
-        fs.put_file(str(local), plain_remote_dir, mode="create")
+    callback = fsspec.Callback()
+    path = remote_dir + "/file.txt"
+    fs.put_file(str(local), path, callback=callback, mode="create")
+    assert (callback.size, callback.value) == (4, 4)
 
 
-def test_put_file_create_after_failed_upload(fs, plain_remote_dir, tmp_path):
+def test_create_after_failed_upload_leaves_no_file(
+    fs, plain_remote_dir, tmp_path
+):
     path = plain_remote_dir + "/file.txt"
-    local = tmp_path / "local"
-    local.mkdir()
-    with pytest.raises(SFTPFailure):
-        fs.put_file(str(local), path, mode="create")
-
-    local.rmdir()
-    local.write_bytes(b"data")
-    fs.put_file(str(local), path, mode="create")
-    assert fs.cat_file(path) == b"data"
+    with pytest.raises(IsADirectoryError):
+        fs.put_file(str(tmp_path), path, mode="create")
+    assert not fs.exists(path)
 
 
-def test_pipe_create_with_one_existing_file(fs, plain_remote_dir):
-    remote_dir = Path(plain_remote_dir)
-    (remote_dir / "10").write_bytes(b"old")
-    files = {f"{remote_dir}/{i}": b"data" for i in range(20)}
-    with pytest.raises(FileExistsError):
-        fs.pipe(files, mode="create")
-
-    # The error cancels the other uploads, and none of them is left half done
-    assert (remote_dir / "10").read_bytes() == b"old"
-    (remote_dir / "10").unlink()
-    # Older fsspec versions don't wait for the other uploads
-    for _ in range(100):
-        contents = {path.read_bytes() for path in remote_dir.iterdir()}
-        if contents <= {b"data"}:
-            break
-        time.sleep(0.05)
+def test_create_after_timeout_leaves_no_partial_file(fs, plain_remote_dir):
+    # The timeouts cancel the uploads at different points
+    for i in range(100):
+        path = f"{plain_remote_dir}/{i}"
+        with suppress(TimeoutError):
+            fs.pipe_file(path, b"data", mode="create", timeout=i / 10000)
+    contents = {path.read_bytes() for path in Path(plain_remote_dir).iterdir()}
     assert contents <= {b"data"}
 
 

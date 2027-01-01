@@ -31,6 +31,7 @@ from sshfs.utils import (
     READ_BLOCK_SIZE,
     WRITE_BLOCK_SIZE,
     as_progress_handler,
+    open_on_channel,
     wrap_exceptions,
 )
 
@@ -326,10 +327,22 @@ class SSHFileSystem(AsyncFileSystem):
                 rpath,
                 block_size=block_size,
                 progress_handler=as_progress_handler(callback),
-                follow_symlinks=True,
             )
 
-        await self._upload(rpath, put, mode)
+        async def write(remote):
+            with open(lpath, "rb") as local:
+                if callback:
+                    callback.set_size(os.fstat(local.fileno()).st_size)
+                while data := local.read(16 * 2**20):
+                    await remote.write(data)
+                    if callback:
+                        callback.relative_update(len(data))
+
+        if mode == "create":
+            put = partial(
+                self._create_file, rpath, write, block_size=block_size
+            )
+        await self._upload(rpath, put)
 
     @wrap_exceptions
     async def _get_file(
@@ -582,50 +595,45 @@ class SSHFileSystem(AsyncFileSystem):
         """Asynchronously writes the given data to a remote file in chunks."""
         path = self._strip_protocol(path)
 
+        async def write(f):
+            for i in range(0, len(data), chunksize):
+                chunk = data[i : i + chunksize]
+                await f.write(chunk)
+
         async def pipe(channel):
             async with channel.open(path, "wb") as f:
-                for i in range(0, len(data), chunksize):
-                    chunk = data[i : i + chunksize]
-                    await f.write(chunk)
+                await write(f)
 
-        await self._upload(path, pipe, mode)
+        if mode == "create":
+            pipe = partial(self._create_file, path, write)
+        await self._upload(path, pipe)
         self.invalidate_cache(path)
 
-    async def _create(self, channel, path):
-        """Create an empty file, which no one else can do at the same time."""
-        try:
-            async with channel.open(path, "xb"):
-                pass
-        except SFTPFailure as exc:
-            # All that SFTP v3 servers say of a file that exists
-            if not await channel.lexists(path):
-                raise
-            raise FileExistsError(
-                errno.EEXIST, os.strerror(errno.EEXIST), path
-            ) from exc
-
-    async def _upload_new(self, path, upload, channel):
-        """Run upload(channel) only if path doesn't exist yet. If it fails,
-        delete the file, so that the upload can be tried again. This also
-        deletes a file that another program has put there since."""
+    async def _create_file(self, path, write, channel, **kwargs):
+        """Run write(file) on a new file. If it fails, path is deleted, even
+        if another program has replaced the file since."""
         # Shielded, because the server can create the file even if the
         # request is cancelled
-        create = asyncio.ensure_future(self._create(channel, path))
+        opening = asyncio.ensure_future(
+            open_on_channel(channel, path, "xb", **kwargs)
+        )
         try:
-            await asyncio.shield(create)
-            await upload(channel)
+            # Some servers refuse to open an existing file for writing, so
+            # write to the file that is already open
+            async with await asyncio.shield(opening) as file:
+                await write(file)
         except BaseException:
             with suppress(Exception):
                 # Raises if the file isn't ours to delete
-                await create
+                file = await opening
+                with suppress(asyncssh.SFTPError):
+                    await file.close()
                 await channel.unlink(path)
             raise
 
-    async def _upload(self, path, upload, mode):
+    async def _upload(self, path, upload):
         """Run upload(channel), creating the parent directories of path
         only if it fails because they're missing."""
-        if mode == "create":
-            upload = partial(self._upload_new, path, upload)
         try:
             async with self._pool.get() as channel:
                 return await upload(channel)
