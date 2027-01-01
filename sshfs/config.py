@@ -25,10 +25,10 @@ def parse_config(
             local_user = getpass.getuser()
 
     version = tuple(map(int, asyncssh.__version__.split(".")))
-    args = [local_user, user, host, port]
+    args = [None, config_files, False]  # last_config, config_paths, reload
     if version >= (2, 19, 0):
-        args = [False, False, *args]  # canonical, final
+        args += [False, False]  # canonical, final
+    args += [local_user, user, host, port]
     if version >= (2, 26, 0):
         args += [(), ()]  # host_key_alias, tunnel: () means not set
-    # None and False: no last_config, no reload
-    return SSHClientConfig.load(None, config_files, False, *args)
+    return SSHClientConfig.load(*args)
