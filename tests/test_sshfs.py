@@ -1,4 +1,5 @@
 import hashlib
+import io
 import os
 import posixpath
 import secrets
@@ -897,6 +898,52 @@ def test_determine_block_size():
     # asyncssh without the limits API at all.
     assert determine(reader, SimpleNamespace()) == READ_BLOCK_SIZE
     assert determine(writer, SimpleNamespace()) == WRITE_BLOCK_SIZE
+
+
+def test_open_size(fs, remote_dir):
+    path = remote_dir + "/a.txt"
+    with fs.open(path, "wb") as stream:
+        stream.write(b"0123456789")
+        assert stream.size == 10
+    with fs.open(path, "rb") as stream:
+        stream.read(4)
+        assert stream.size == 10
+
+
+def test_read_block(fs, remote_dir):
+    path = remote_dir + "/a.txt"
+    fs.pipe_file(path, b"one\ntwo\nthree\n")
+    assert fs.read_block(path, 0, 6, b"\n") == b"one\ntwo\n"
+    assert fs.read_block(path, 6, 20, b"\n") == b"three\n"
+    assert fs.read_block(path, 4, None) == b"two\nthree\n"
+
+
+def test_open_readinto(fs, remote_dir):
+    path = remote_dir + "/a.txt"
+    fs.pipe_file(path, b"0123456789")
+    with fs.open(path, "rb") as stream:
+        buffer = bytearray(6)
+        assert stream.readinto(buffer) == 6
+        assert buffer == b"012345"
+        assert stream.readinto(buffer) == 4
+        assert buffer == b"678945"
+        assert stream.readinto(buffer) == 0
+
+    with io.BufferedReader(fs.open(path, "rb")) as stream:
+        assert stream.read(3) == b"012"
+        assert stream.peek(1).startswith(b"3")
+        assert stream.seek(-2, io.SEEK_END) == 8
+        assert stream.read() == b"89"
+
+
+@pytest.mark.parametrize("mode, data", [("x", "data"), ("xb", b"data")])
+def test_open_x(fs, remote_dir, mode, data):
+    path = remote_dir + "/a.txt"
+    with fs.open(path, mode) as stream:
+        assert stream.writable()
+        assert not stream.readable()
+        stream.write(data)
+    assert fs.cat_file(path) == b"data"
 
 
 def test_open_rw(fs, remote_dir):
