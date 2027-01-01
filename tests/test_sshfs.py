@@ -955,6 +955,33 @@ def test_open_x_existing_file(fs, remote_dir, mode):
     assert fs.cat_file(path) == b"data"
 
 
+def test_open_x_broken_link(fs, plain_remote_dir):
+    path = Path(plain_remote_dir, "link")
+    path.symlink_to("missing")
+    with pytest.raises(FileExistsError):
+        fs.open(str(path), "xb")
+
+
+def test_open_x_after_concurrent_delete(fs, remote_dir, monkeypatch):
+    path = remote_dir + "/a.txt"
+    fs.pipe_file(path, b"old")
+    lexists = SFTPClient.lexists
+
+    async def delete_first(self, path):
+        await self.unlink(path)
+        return await lexists(self, path)
+
+    monkeypatch.setattr(SFTPClient, "lexists", delete_first)
+    with fs.open(path, "xb") as file:
+        file.write(b"new")
+    assert fs.cat_file(path) == b"new"
+
+
+def test_open_w_directory(fs, remote_dir):
+    with pytest.raises(SFTPFailure):
+        fs.open(remote_dir, "wb")
+
+
 def test_open_rw(fs, remote_dir):
     data = b"dvc.org"
 

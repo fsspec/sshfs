@@ -77,18 +77,23 @@ class SSHFile(io.IOBase):
                 self.blocksize = (
                     self._determine_block_size(channel) * self.max_requests
                 )
-            try:
-                return await channel.open(
-                    self.path,
-                    self.mode,
-                    block_size=self.blocksize // self.max_requests,
-                    max_requests=self.max_requests,
-                )
-            except SFTPFailure as exc:
-                # SFTP v3 has no error code for a file that exists
-                if "x" in self.mode and await channel.lexists(self.path):
-                    raise SFTPFileAlreadyExists(exc.reason) from exc
-                raise
+            for last_try in (False, True):
+                try:
+                    return await channel.open(
+                        self.path,
+                        self.mode,
+                        block_size=self.blocksize // self.max_requests,
+                        max_requests=self.max_requests,
+                    )
+                except SFTPFailure as exc:
+                    if "x" not in self.mode:
+                        raise
+                    # SFTP v3 has no error code for a file that exists
+                    if await channel.lexists(self.path):
+                        raise SFTPFileAlreadyExists(exc.reason) from exc
+                    # The file may have been deleted since the first try
+                    if last_try:
+                        raise
 
     read = _mirror_method("read")
     seek = _mirror_method("seek")
