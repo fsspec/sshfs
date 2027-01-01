@@ -107,15 +107,20 @@ class SSHFile(io.IOBase):
         size = -1 if size is None else size
         line = self._ahead.readline(size)
         while len(line) != size and not line.endswith(b"\n"):
-            # A single request for the first lines, and as many at once as
-            # read() sends for a long file
+            # One request at first, then twice as much as last time, up to what
+            # read() sends at once. Parallel requests stay before the end: in
+            # a file that is growing, those after it leave gaps of zeros.
+            block = self.blocksize // self.max_requests or READ_BLOCK_SIZE
+            block = min(block, READ_BLOCK_SIZE)
             ahead = min(2 * self._ahead_len, self.blocksize)
-            data = self._read(max(ahead, READ_BLOCK_SIZE))
+            if ahead > block:
+                ahead = min(ahead, (self.size or 0) - self._tell())
+            data = self._read(max(ahead, block))
             if not data:
                 break
             self._ahead = io.BytesIO(data)
             self._ahead_len = len(data)
-            line += self._ahead.readline(max(size - len(line), -1))
+            line += self._ahead.readline(size - len(line))
         return line
 
     def read(self, size=-1):

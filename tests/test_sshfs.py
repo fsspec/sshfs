@@ -1033,6 +1033,19 @@ def test_readline_after_seek(fs, remote_dir, remote_reads):
             assert remote_reads == [READ_BLOCK_SIZE]
 
 
+@pytest.mark.parametrize("block_size", [READ_BLOCK_SIZE, 4096])
+def test_readline_at_end(fs, remote_dir, remote_reads, block_size):
+    path = remote_dir + "/a.txt"
+    fs.pipe_file(path, b"line\n" * 100_000)
+    with fs.open(path, "rb", block_size=block_size) as stream:
+        assert len(list(stream)) == 100_000
+        remote_reads.clear()
+        assert stream.readline() == b""
+        # Parallel requests after the end of a growing file leave gaps of
+        # zeros in the data
+        assert remote_reads == [block_size]
+
+
 @pytest.mark.parametrize("block_size", [None, 0, 4096])
 def test_readline_size(fs, remote_dir, block_size):
     path = remote_dir + "/a.txt"
