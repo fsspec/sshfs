@@ -149,7 +149,19 @@ class SSHFile(io.IOBase):
         return True
 
     def writable(self):
-        return any(x in self.mode for x in ["a", "w", "+"])
+        return any(x in self.mode for x in ["a", "w", "x", "+"])
+
+    _stat = _mirror_method("stat")
+
+    @property
+    def size(self):
+        return self._stat().size
+
+    def readinto(self, buffer):
+        with memoryview(buffer).cast("B") as view:
+            data = self.read(len(view))
+            view[: len(data)] = data
+            return len(data)
 
     def close(self):
         if self._closed:
