@@ -91,6 +91,32 @@ def fs_hard_queue(ssh_server, user="user"):
 
 
 @pytest.fixture
+def asyncssh_fs(request):
+    # asyncssh's server supports all SFTP versions, and files that are open
+    # for both reading and writing, which mockssh doesn't
+    version = getattr(request, "param", 3)
+    server = sync(
+        get_loop(),
+        asyncssh.listen,
+        "127.0.0.1",
+        port=0,
+        server_host_keys=[USERS["user"]],
+        authorized_client_keys=f"{USERS['user']}.pub",
+        sftp_factory=True,
+        sftp_version=version,
+    )
+    host, port = server.sockets[0].getsockname()
+    yield SSHFileSystem(
+        host=host,
+        port=port,
+        username="user",
+        client_keys=[USERS["user"]],
+        sftp_client_kwargs={"sftp_version": version},
+    )
+    get_loop().call_soon_threadsafe(server.close)
+
+
+@pytest.fixture
 def non_utf8_file(tmp_path):
     # The mock server encodes SFTP names as strict UTF-8, so only the methods
     # that run shell commands can be tested with names that aren't valid UTF-8
@@ -220,47 +246,21 @@ def test_info_timestamps_are_tz_aware_utc(fs, remote_dir):
         assert details[key].tzinfo == UTC
 
 
-def test_decode_attributes_missing_timestamps(fs):
-    attrs = SFTPAttrs(
-        permissions=0o100644, size=0, uid=0, gid=0, atime=None, mtime=None
-    )
-    details = fs._decode_attributes(attrs)
+def test_decode_attributes_missing_fields(fs):
+    details = fs._decode_attributes(SFTPAttrs())
+    assert details["type"] == "unknown"
     assert details["time"] is None
     assert details["mtime"] is None
 
 
-def test_decode_attributes_missing_permissions(fs):
-    assert fs._decode_attributes(SFTPAttrs())["type"] == "unknown"
-
-
-@pytest.mark.parametrize("version", [3, 4, 5, 6])
-def test_find_types_by_sftp_version(tmp_path, version):
+@pytest.mark.parametrize("asyncssh_fs", [3, 4, 5, 6], indirect=True)
+def test_find_returns_file_types(asyncssh_fs, tmp_path):
     (tmp_path / "dir").mkdir()
     (tmp_path / "dir" / "file").touch()
     (tmp_path / "link").symlink_to("dir")
     os.mkfifo(tmp_path / "fifo")
 
-    # mockssh only supports SFTP version 3
-    server = sync(
-        get_loop(),
-        asyncssh.listen,
-        "127.0.0.1",
-        port=0,
-        server_host_keys=[USERS["user"]],
-        authorized_client_keys=f"{USERS['user']}.pub",
-        sftp_factory=True,
-        sftp_version=version,
-    )
-    fs = SSHFileSystem(
-        host="127.0.0.1",
-        port=server.sockets[0].getsockname()[1],
-        username="user",
-        client_keys=[USERS["user"]],
-        sftp_client_kwargs={"sftp_version": version},
-    )
-    found = fs.find(str(tmp_path), withdirs=True, detail=True)
-    get_loop().call_soon_threadsafe(server.close)
-
+    found = asyncssh_fs.find(str(tmp_path), withdirs=True, detail=True)
     types = {os.path.relpath(k, tmp_path): v["type"] for k, v in found.items()}
     assert types == {
         ".": "directory",

@@ -9,9 +9,6 @@ from glob import has_magic
 
 import asyncssh
 from asyncssh.sftp import (
-    FILEXFER_TYPE_DIRECTORY,
-    FILEXFER_TYPE_REGULAR,
-    FILEXFER_TYPE_SYMLINK,
     SFTPFailure,
     SFTPFileAlreadyExists,
     SFTPFileIsADirectory,
@@ -44,9 +41,9 @@ _DEFAULT_MAX_SESSIONS = 10
 
 # SFTP v4 and later don't send the file type in the permissions
 _FILE_TYPES = {
-    FILEXFER_TYPE_DIRECTORY: "directory",
-    FILEXFER_TYPE_REGULAR: "file",
-    FILEXFER_TYPE_SYMLINK: "link",
+    asyncssh.FILEXFER_TYPE_DIRECTORY: "directory",
+    asyncssh.FILEXFER_TYPE_REGULAR: "file",
+    asyncssh.FILEXFER_TYPE_SYMLINK: "link",
 }
 
 
