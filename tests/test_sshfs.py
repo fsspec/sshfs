@@ -946,12 +946,11 @@ def test_open_x(fs, remote_dir, mode, data):
     assert fs.cat_file(path) == b"data"
 
 
-@pytest.mark.parametrize("mode", ["x", "xb"])
-def test_open_x_existing_file(fs, remote_dir, mode):
+def test_open_x_existing_file(fs, remote_dir):
     path = remote_dir + "/a.txt"
     fs.pipe_file(path, b"data")
     with pytest.raises(FileExistsError):
-        fs.open(path, mode)
+        fs.open(path, "xb")
     assert fs.cat_file(path) == b"data"
 
 
@@ -962,19 +961,31 @@ def test_open_x_broken_link(fs, plain_remote_dir):
         fs.open(str(path), "xb")
 
 
-def test_open_x_after_concurrent_delete(fs, remote_dir, monkeypatch):
-    path = remote_dir + "/a.txt"
-    fs.pipe_file(path, b"old")
-    lexists = SFTPClient.lexists
+def test_open_x_after_concurrent_delete(fs, plain_remote_dir, monkeypatch):
+    path = Path(plain_remote_dir, "a.txt")
+    path.touch()
+    original_open = SFTPClient.open
 
-    async def delete_first(self, path):
-        await self.unlink(path)
-        return await lexists(self, path)
+    async def open(self, *args, **kwargs):
+        try:
+            return await original_open(self, *args, **kwargs)
+        except SFTPFailure:
+            path.unlink()
+            raise
 
-    monkeypatch.setattr(SFTPClient, "lexists", delete_first)
-    with fs.open(path, "xb") as file:
-        file.write(b"new")
-    assert fs.cat_file(path) == b"new"
+    monkeypatch.setattr(SFTPClient, "open", open)
+    fs.open(str(path), "xb").close()
+    assert path.exists()
+
+
+def test_open_x_other_failure(fs, remote_dir, monkeypatch):
+    # Such as a full disk
+    async def open(*args, **kwargs):
+        raise SFTPFailure("Failure")
+
+    monkeypatch.setattr(SFTPClient, "open", open)
+    with pytest.raises(SFTPFailure):
+        fs.open(remote_dir + "/a.txt", "xb")
 
 
 def test_open_w_directory(fs, remote_dir):
