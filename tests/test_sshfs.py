@@ -25,6 +25,7 @@ from asyncssh.sftp import (
     SFTPNoSuchPath,
     SFTPOpUnsupported,
 )
+from fsspec.asyn import get_loop, sync
 
 from sshfs import SSHFileSystem
 from sshfs.file import SSHFile
@@ -226,6 +227,48 @@ def test_decode_attributes_missing_timestamps(fs):
     details = fs._decode_attributes(attrs)
     assert details["time"] is None
     assert details["mtime"] is None
+
+
+def test_decode_attributes_missing_permissions(fs):
+    assert fs._decode_attributes(SFTPAttrs())["type"] == "unknown"
+
+
+@pytest.mark.parametrize("version", [3, 4, 5, 6])
+def test_find_types_by_sftp_version(tmp_path, version):
+    (tmp_path / "dir").mkdir()
+    (tmp_path / "dir" / "file").touch()
+    (tmp_path / "link").symlink_to("dir")
+    os.mkfifo(tmp_path / "fifo")
+
+    # mockssh only supports SFTP version 3
+    server = sync(
+        get_loop(),
+        asyncssh.listen,
+        "127.0.0.1",
+        port=0,
+        server_host_keys=[USERS["user"]],
+        authorized_client_keys=f"{USERS['user']}.pub",
+        sftp_factory=True,
+        sftp_version=version,
+    )
+    fs = SSHFileSystem(
+        host="127.0.0.1",
+        port=server.get_port(),
+        username="user",
+        client_keys=[USERS["user"]],
+        sftp_client_kwargs={"sftp_version": version},
+    )
+    found = fs.find(str(tmp_path), withdirs=True, detail=True)
+    get_loop().call_soon_threadsafe(server.close)
+
+    types = {os.path.relpath(k, tmp_path): v["type"] for k, v in found.items()}
+    assert types == {
+        ".": "directory",
+        "dir": "directory",
+        "dir/file": "file",
+        "link": "link",
+        "fifo": "unknown",
+    }
 
 
 @pytest.fixture
