@@ -40,6 +40,8 @@ def parse_config(
         )
     canonical = False
     final = False
+    # asyncssh 2.26.0 added host_key_alias and tunnel, () means not set
+    extra = ((), ()) if version >= (2, 26, 0) else ()
     return SSHClientConfig.load(
         last_config,
         config_files,
@@ -50,4 +52,5 @@ def parse_config(
         user,
         host,
         port,
+        *extra,
     )
