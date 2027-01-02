@@ -92,9 +92,7 @@ def fs_hard_queue(ssh_server, user="user"):
 
 @pytest.fixture
 def asyncssh_fs(request):
-    # asyncssh's server supports all SFTP versions, and files that are open
-    # for both reading and writing, which mockssh doesn't
-    version = getattr(request, "param", 3)
+    # mockssh only supports SFTP v3
     server = sync(
         get_loop(),
         asyncssh.listen,
@@ -103,7 +101,7 @@ def asyncssh_fs(request):
         server_host_keys=[USERS["user"]],
         authorized_client_keys=f"{USERS['user']}.pub",
         sftp_factory=True,
-        sftp_version=version,
+        sftp_version=request.param,
     )
     host, port = server.sockets[0].getsockname()
     yield SSHFileSystem(
@@ -111,7 +109,7 @@ def asyncssh_fs(request):
         port=port,
         username="user",
         client_keys=[USERS["user"]],
-        sftp_client_kwargs={"sftp_version": version},
+        sftp_client_kwargs={"sftp_version": request.param},
     )
     get_loop().call_soon_threadsafe(server.close)
 
