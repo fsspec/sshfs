@@ -10,9 +10,6 @@ from sshfs.utils import (
     wrap_exceptions,
 )
 
-# The most that readline() reads at once
-_MAX_READ_AHEAD = 32 * 2**20
-
 
 class SSHFile(io.IOBase):
     def __init__(
@@ -32,17 +29,12 @@ class SSHFile(io.IOBase):
         # shutil.copyfileobj(src, dst, length=file.blocksize) and since we are
         # using pipelining, we are going to reflect the total size rather than
         # a size of chunk to our limits.
-        self.blocksize = (
-            None if block_size is None else block_size * self.max_requests
-        )
+        self.blocksize = block_size * self.max_requests if block_size else None
 
         self.kwargs = kwargs
 
         self._file = sync(self.loop, self._open_file)
         self._closed = False
-
-        # What readline() has read ahead of the position of this file
-        self._ahead = io.BytesIO()
 
     def _determine_block_size(self, channel):
         # Use the limits reported by the server (limits@openssh.com) to
@@ -86,68 +78,15 @@ class SSHFile(io.IOBase):
                 max_requests=self.max_requests,
             )
 
-    _read = _mirror_method("read")
-    _seek = _mirror_method("seek")
-    _tell = _mirror_method("tell")
+    read = _mirror_method("read")
+    seek = _mirror_method("seek")
+    tell = _mirror_method("tell")
 
-    _write = _mirror_method("write")
+    write = _mirror_method("write")
     fsync = _mirror_method("fsync")
-    _truncate = _mirror_method("truncate")
+    truncate = _mirror_method("truncate")
 
     _close = _mirror_method("close")
-
-    def _unread(self):
-        return len(self._ahead.getbuffer()) - self._ahead.tell()
-
-    def _drop_ahead(self):
-        # Put the remote file back to the position of this one
-        if unread := self._unread():
-            self._seek(-unread, io.SEEK_CUR)
-        self._ahead = io.BytesIO()
-
-    def readline(self, size=-1):
-        # io.IOBase.readline() sends a request for every byte
-        size = -1 if size is None else size
-        line = self._ahead.readline(size)
-        while len(line) != size and not line.endswith(b"\n"):
-            # One request at first, then twice as much as last time
-            block = self.blocksize // self.max_requests or READ_BLOCK_SIZE
-            block = min(block, READ_BLOCK_SIZE)
-            ahead = 2 * self._ahead.tell()
-            ahead = min(ahead, self.blocksize, _MAX_READ_AHEAD)
-            if ahead > block:
-                # In a file that is growing, parallel requests after the end
-                # leave gaps of zeros
-                ahead = min(ahead, (self.size or 0) - self._tell())
-            data = self._read(max(ahead, block))
-            self._ahead = io.BytesIO(data)
-            if not data:
-                break
-            line += self._ahead.readline(size - len(line))
-        return line
-
-    def read(self, size=-1):
-        rest = b""
-        if size is None or size < 0:
-            rest = self._read()
-        elif size > self._unread():
-            rest = self._read(size - self._unread())
-        return self._ahead.read(size) + rest
-
-    def seek(self, offset, whence=io.SEEK_SET):
-        self._drop_ahead()
-        return self._seek(offset, whence)
-
-    def tell(self):
-        return self._tell() - self._unread()
-
-    def write(self, data):
-        self._drop_ahead()
-        return self._write(data)
-
-    def truncate(self, size=None):
-        self._drop_ahead()
-        return self._truncate(size)
 
     def readable(self):
         return "r" in self.mode or "+" in self.mode
@@ -170,13 +109,15 @@ class SSHFile(io.IOBase):
             view[: len(data)] = data
             return len(data)
 
+    def readall(self):
+        return self.read()
+
     def close(self):
         if self._closed:
             return None
 
         self._close()
         self._closed = True
-        self._ahead.close()
 
     def __enter__(self):
         return self
@@ -187,3 +128,14 @@ class SSHFile(io.IOBase):
     @property
     def closed(self):
         return self._closed
+
+
+class BufferedSSHFile(io.BufferedReader):
+    """Reads at least one block at a time. Without it, readline() would send
+    a request for every byte."""
+
+    def __init__(self, file):
+        super().__init__(file, file.blocksize // file.max_requests)
+
+    def __getattr__(self, name):
+        return getattr(self.raw, name)
