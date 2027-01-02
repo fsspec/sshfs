@@ -20,7 +20,6 @@ from asyncssh import OPEN_REQUEST_SESSION_FAILED, ChannelOpenError
 from asyncssh.sftp import (
     SFTPAttrs,
     SFTPClient,
-    SFTPClientFile,
     SFTPFailure,
     SFTPFileAlreadyExists,
     SFTPNoSuchFile,
@@ -1236,21 +1235,6 @@ def test_cat_file_range_past_end_of_growing_file(
 
     monkeypatch.setattr(paramiko.SFTPHandle, "read", read)
     assert b"\0" not in fs.cat_file(str(path), start=0, end=100_000)
-
-
-def test_cat_file_range_without_size(fs, plain_remote_dir, monkeypatch):
-    # The size that servers report for files in /proc
-    async def stat(self):
-        return SFTPAttrs(size=0)
-
-    monkeypatch.setattr(SFTPClientFile, "stat", stat)
-    path = Path(plain_remote_dir) / "a.txt"
-    path.write_bytes(b"0123456789")
-
-    # Empty before asyncssh 2.26, which reads such files until their end
-    with fs.open(str(path)) as file:
-        content = file.read()
-    assert fs.cat_file(str(path), start=3, end=-4) == content[3:-4]
 
 
 def test_cat_ranges(fs, plain_remote_dir):

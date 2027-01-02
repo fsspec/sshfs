@@ -592,12 +592,10 @@ class SSHFileSystem(AsyncFileSystem):
         """Asynchronously fetch the bytes content[start:end] of a file"""
         path = self._strip_protocol(path)
         async with self._pool.get() as channel, channel.open(path, "rb") as f:
-            size = (await f.stat()).size
-            if not size:
-                # Files in /proc report no size, but can be read whole
-                return (await f.read())[start:end]
-
+            if start is None and end is None:
+                return await f.read()
             # Reads past the end of a growing file can return NUL bytes
+            size = (await f.stat()).size
             start, end, _ = slice(start, end).indices(size)
             return await f.read(end - start, start) if start < end else b""
 
