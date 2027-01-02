@@ -14,7 +14,7 @@ from types import SimpleNamespace
 
 import asyncssh
 import fsspec
-import paramiko
+import mockssh.sftp
 import pytest
 from asyncssh import OPEN_REQUEST_SESSION_FAILED, ChannelOpenError
 from asyncssh.sftp import (
@@ -1018,7 +1018,7 @@ def test_read_lines_while_file_grows(
     path = Path(plain_remote_dir, "a.txt")
     line = b"x" * 99 + b"\n"
     path.write_bytes(line * 5_000)
-    original_read = paramiko.SFTPHandle.read
+    original_read = mockssh.sftp.SFTPHandle.read
 
     def read(self, offset, length):
         data = original_read(self, offset, length)
@@ -1027,7 +1027,7 @@ def test_read_lines_while_file_grows(
             path.write_bytes(line * 20_000)
         return data
 
-    monkeypatch.setattr(paramiko.SFTPHandle, "read", read)
+    monkeypatch.setattr(mockssh.sftp.SFTPHandle, "read", read)
     with fs.open(str(path), "rb", block_size=block_size) as stream:
         # asyncssh fills gaps between parallel reads with zeros
         assert set(stream) == {line}
