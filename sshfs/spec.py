@@ -23,7 +23,7 @@ from fsspec.asyn import (
 )
 from fsspec.utils import infer_storage_options, stringify_path
 
-from sshfs.file import SSHFile
+from sshfs.file import BufferedSSHFile, SSHFile
 from sshfs.pools import SFTPSoftChannelPool
 from sshfs.utils import (
     READ_BLOCK_SIZE,
@@ -580,9 +580,10 @@ class SSHFileSystem(AsyncFileSystem):
             root = "."
         return super().get_mapper(root, *args, **kwargs)
 
-    def _open(self, path, *args, **kwargs):
+    def _open(self, path, mode="rb", **kwargs):
         path = self._strip_protocol(path)
-        return SSHFile(self, path, *args, **kwargs)
+        file = SSHFile(self, path, mode, **kwargs)
+        return BufferedSSHFile(file) if mode == "rb" else file
 
     @wrap_exceptions
     async def _cat_file(self, path, start=None, end=None, **kwargs):

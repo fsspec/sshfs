@@ -30,9 +30,7 @@ class SSHFile(io.IOBase):
         # shutil.copyfileobj(src, dst, length=file.blocksize) and since we are
         # using pipelining, we are going to reflect the total size rather than
         # a size of chunk to our limits.
-        self.blocksize = (
-            None if block_size is None else block_size * self.max_requests
-        )
+        self.blocksize = block_size * self.max_requests if block_size else None
 
         self.kwargs = kwargs
 
@@ -113,6 +111,9 @@ class SSHFile(io.IOBase):
             view[: len(data)] = data
             return len(data)
 
+    def readall(self):
+        return self.read()
+
     def close(self):
         if self._closed:
             return None
@@ -129,3 +130,14 @@ class SSHFile(io.IOBase):
     @property
     def closed(self):
         return self._closed
+
+
+class BufferedSSHFile(io.BufferedReader):
+    """Reads at least one block at a time. Without it, readline() would send
+    a request for every byte."""
+
+    def __init__(self, file):
+        super().__init__(file, file.blocksize // file.max_requests)
+
+    def __getattr__(self, name):
+        return getattr(self.raw, name)

@@ -20,6 +20,7 @@ from asyncssh import OPEN_REQUEST_SESSION_FAILED, ChannelOpenError
 from asyncssh.sftp import (
     SFTPAttrs,
     SFTPClient,
+    SFTPClientFile,
     SFTPFailure,
     SFTPFileAlreadyExists,
     SFTPNoSuchFile,
@@ -904,9 +905,11 @@ def test_open_block_size(fs, remote_dir):
     fs.touch(remote_dir + "/a.txt")
     with fs.open(remote_dir + "/a.txt", "rb") as file:
         assert file.blocksize == READ_BLOCK_SIZE * file.max_requests
+    with fs.open(remote_dir + "/a.txt", "rb", block_size=0) as file:
+        assert file.blocksize == READ_BLOCK_SIZE * file.max_requests
     with fs.open(remote_dir + "/b.txt", "wb") as file:
         assert file.blocksize == WRITE_BLOCK_SIZE * file.max_requests
-    # An explicit block_size always wins.
+    # An explicit block_size wins, unless it's 0.
     with fs.open(remote_dir + "/c.txt", "wb", block_size=4096) as file:
         assert file.blocksize == 4096 * file.max_requests
 
@@ -1071,6 +1074,70 @@ def test_open_rwa(fs, remote_dir):
 
     with fs.open(remote_dir + "/c.txt", "rb") as stream:
         assert stream.read() == data * 400
+
+
+@pytest.fixture
+def remote_reads(monkeypatch):
+    """The sizes that the files ask the server for"""
+    sizes = []
+    read = SFTPClientFile.read
+
+    async def spy(self, size=-1, offset=None):
+        sizes.append(size)
+        return await read(self, size, offset)
+
+    monkeypatch.setattr(SFTPClientFile, "read", spy)
+    return sizes
+
+
+def test_read_lines(fs, remote_dir, remote_reads):
+    path = remote_dir + "/a.txt"
+    lines = [b"x" * (i % 100) + b"\n" for i in range(2000)]
+    fs.pipe_file(path, b"".join(lines))
+    with fs.open(path, "rb") as stream:
+        assert list(stream) == lines
+    # Not a request for every byte
+    assert len(remote_reads) < 5
+
+
+@pytest.mark.parametrize("block_size", [None, 4096, 2**20])
+def test_read_lines_while_file_grows(
+    fs, plain_remote_dir, monkeypatch, block_size
+):
+    path = Path(plain_remote_dir, "a.txt")
+    line = b"x" * 99 + b"\n"
+    path.write_bytes(line * 5_000)
+    original_read = mockssh.sftp.SFTPHandle.read
+
+    def read(self, offset, length):
+        data = original_read(self, offset, length)
+        if offset > 500_000:
+            # The file grows right after a read past its end
+            path.write_bytes(line * 20_000)
+        return data
+
+    monkeypatch.setattr(mockssh.sftp.SFTPHandle, "read", read)
+    with fs.open(str(path), "rb", block_size=block_size) as stream:
+        # asyncssh fills gaps between parallel reads with zeros
+        assert set(stream) == {line}
+
+
+def test_read_after_readline(fs, remote_dir):
+    path = remote_dir + "/a.txt"
+    fs.pipe_file(path, b"one\ntwo\n" + b"x" * 200_000)
+    with fs.open(path, "rb") as stream:
+        assert stream.readline() == b"one\n"
+        assert stream.tell() == 4
+        assert stream.read(2) == b"tw"
+        assert stream.read() == b"o\n" + b"x" * 200_000
+
+
+def test_read_whole_file_at_once(fs, remote_dir, remote_reads):
+    path = remote_dir + "/a.txt"
+    fs.pipe_file(path, b"data")
+    with fs.open(path, "rb") as stream:
+        assert stream.read() == b"data"
+    assert len(remote_reads) == 1
 
 
 def test_open_r_seek(fs, remote_dir):
