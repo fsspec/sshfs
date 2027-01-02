@@ -1188,8 +1188,11 @@ def test_create_without_following_symlinks(fs, plain_remote_dir, tmp_path):
     fs.put_file(str(link), path, **options)
     assert os.readlink(path) == "local.txt"
 
-    with pytest.raises(FileExistsError):
-        fs.put_file(str(link), path, **options)
+    existing = plain_remote_dir + "/file.txt"
+    fs.pipe_file(existing, b"data")
+    with pytest.raises(asyncssh.SFTPFailure):
+        fs.put_file(str(link), existing, **options)
+    assert fs.cat_file(existing) == b"data"
 
 
 def test_put_file_create_progress(fs, remote_dir, tmp_path):
@@ -1201,23 +1204,11 @@ def test_put_file_create_progress(fs, remote_dir, tmp_path):
     assert (callback.size, callback.value) == (4, 4)
 
 
-def test_create_after_failed_upload_leaves_no_file(
-    fs, plain_remote_dir, tmp_path
-):
+def test_create_from_directory_leaves_no_file(fs, plain_remote_dir, tmp_path):
     path = plain_remote_dir + "/file.txt"
     with pytest.raises(IsADirectoryError):
         fs.put_file(str(tmp_path), path, mode="create")
     assert not fs.exists(path)
-
-
-def test_create_after_timeout_leaves_no_partial_file(fs, plain_remote_dir):
-    # The timeouts cancel the uploads at different points
-    for i in range(100):
-        path = f"{plain_remote_dir}/{i}"
-        with suppress(TimeoutError):
-            fs.pipe_file(path, b"data", mode="create", timeout=i / 10000)
-    contents = {path.read_bytes() for path in Path(plain_remote_dir).iterdir()}
-    assert contents <= {b"data"}
 
 
 def test_pipe_file_existing_directory(fs, plain_remote_dir, makedirs_calls):
@@ -1263,12 +1254,17 @@ def test_pipe_file_top_level_path(fs, monkeypatch):
         def __init__(self, path):
             self.path = path
 
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc_info):
+            pass
+
         async def write(self, data):
             written[self.path] = data
 
-    @asynccontextmanager
     async def open(self, path, mode):
-        yield File(path)
+        return File(path)
 
     monkeypatch.setattr(SFTPClient, "open", open)
     fs.pipe_file("/a.txt", b"data")

@@ -6,7 +6,6 @@ import stat
 import weakref
 from contextlib import AsyncExitStack, suppress
 from datetime import UTC, datetime
-from functools import partial
 from glob import has_magic
 
 import asyncssh
@@ -333,32 +332,22 @@ class SSHFileSystem(AsyncFileSystem):
                 follow_symlinks=follow_symlinks,
             )
 
-        async def create_symlink(channel):
-            try:
-                await channel.symlink(os.readlink(lpath), rpath)
-            except SFTPFailure as exc:
-                # SFTP v3 has no error code for a path that exists
-                if await channel.lexists(rpath):
-                    raise FileExistsError(
-                        errno.EEXIST, os.strerror(errno.EEXIST), rpath
-                    ) from exc
-                raise
-
-        async def write(remote):
+        async def create(channel):
             with open(lpath, "rb") as local:
                 if callback:
                     callback.set_size(os.fstat(local.fileno()).st_size)
-                while data := local.read(16 * 2**20):
-                    await remote.write(data)
-                    if callback:
-                        callback.relative_update(len(data))
+                async with await open_on_channel(
+                    channel, rpath, "xb", block_size=block_size
+                ) as remote:
+                    while data := local.read(16 * 2**20):
+                        await remote.write(data)
+                        if callback:
+                            callback.relative_update(len(data))
 
-        if mode == "create" and not follow_symlinks and os.path.islink(lpath):
-            put = create_symlink
-        elif mode == "create":
-            put = partial(
-                self._create_file, rpath, write, block_size=block_size
-            )
+        # The server never replaces a file with a symlink
+        copy_link = not follow_symlinks and os.path.islink(lpath)
+        if mode == "create" and not copy_link:
+            put = create
         await self._upload(rpath, put)
 
     @wrap_exceptions
@@ -613,41 +602,15 @@ class SSHFileSystem(AsyncFileSystem):
         """Asynchronously writes the given data to a remote file in chunks."""
         path = self._strip_protocol(path)
 
-        async def write(f):
-            for i in range(0, len(data), chunksize):
-                chunk = data[i : i + chunksize]
-                await f.write(chunk)
-
         async def pipe(channel):
-            async with channel.open(path, "wb") as f:
-                await write(f)
+            file_mode = "xb" if mode == "create" else "wb"
+            async with await open_on_channel(channel, path, file_mode) as f:
+                for i in range(0, len(data), chunksize):
+                    chunk = data[i : i + chunksize]
+                    await f.write(chunk)
 
-        if mode == "create":
-            pipe = partial(self._create_file, path, write)
         await self._upload(path, pipe)
         self.invalidate_cache(path)
-
-    async def _create_file(self, path, write, channel, **kwargs):
-        """Run write(file) on a new file. If it fails, path is deleted, even
-        if another program has replaced the file since."""
-        # Shielded, because the server can create the file even if the
-        # request is cancelled
-        opening = asyncio.ensure_future(
-            open_on_channel(channel, path, "xb", **kwargs)
-        )
-        try:
-            # Some servers refuse to open an existing file for writing, so
-            # write to the file that is already open
-            async with await asyncio.shield(opening) as file:
-                await write(file)
-        except BaseException:
-            with suppress(Exception):
-                # Raises if the file isn't ours to delete
-                file = await opening
-                with suppress(asyncssh.SFTPError):
-                    await file.close()
-                await channel.unlink(path)
-            raise
 
     async def _upload(self, path, upload):
         """Run upload(channel), creating the parent directories of path
