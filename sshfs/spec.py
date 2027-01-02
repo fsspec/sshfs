@@ -29,6 +29,7 @@ from sshfs.utils import (
     READ_BLOCK_SIZE,
     WRITE_BLOCK_SIZE,
     as_progress_handler,
+    open_on_channel,
     wrap_exceptions,
 )
 
@@ -311,8 +312,12 @@ class SSHFileSystem(AsyncFileSystem):
         rpath,
         block_size=WRITE_BLOCK_SIZE,
         callback=None,
+        mode="overwrite",
+        follow_symlinks=True,
         **kwargs,
     ):
+        """Upload a local file. With follow_symlinks=False, a symlink is
+        copied as a symlink, instead of the file that it points to."""
         rpath = self._strip_protocol(rpath)
 
         async def put(channel):
@@ -321,8 +326,25 @@ class SSHFileSystem(AsyncFileSystem):
                 rpath,
                 block_size=block_size,
                 progress_handler=as_progress_handler(callback),
+                follow_symlinks=follow_symlinks,
             )
 
+        async def create(channel):
+            with open(lpath, "rb") as local:
+                if callback:
+                    callback.set_size(os.fstat(local.fileno()).st_size)
+                async with await open_on_channel(
+                    channel, rpath, "xb", block_size=block_size
+                ) as remote:
+                    while data := local.read(16 * 2**20):
+                        await remote.write(data)
+                        if callback:
+                            callback.relative_update(len(data))
+
+        # The server never replaces a file with a symlink
+        copy_link = not follow_symlinks and os.path.islink(lpath)
+        if mode == "create" and not copy_link:
+            put = create
         await self._upload(rpath, put)
 
     @wrap_exceptions
@@ -337,6 +359,7 @@ class SSHFileSystem(AsyncFileSystem):
                     rpath,
                     block_size=block_size,
                     progress_handler=as_progress_handler(callback),
+                    follow_symlinks=True,
                 )
             except (SFTPFailure, SFTPFileIsADirectory):
                 # fsspec's recursive get passes directories too
@@ -570,12 +593,15 @@ class SSHFileSystem(AsyncFileSystem):
                 return await f.read()
 
     @wrap_exceptions
-    async def _pipe_file(self, path, data, chunksize=50 * 2**20, **kwargs):
+    async def _pipe_file(
+        self, path, data, chunksize=50 * 2**20, mode="overwrite", **kwargs
+    ):
         """Asynchronously writes the given data to a remote file in chunks."""
         path = self._strip_protocol(path)
 
         async def pipe(channel):
-            async with channel.open(path, "wb") as f:
+            file_mode = "xb" if mode == "create" else "wb"
+            async with await open_on_channel(channel, path, file_mode) as f:
                 for i in range(0, len(data), chunksize):
                     chunk = data[i : i + chunksize]
                     await f.write(chunk)
