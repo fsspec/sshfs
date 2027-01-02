@@ -1034,6 +1034,27 @@ def test_put_file(fs, remote_dir, file_path, tmp_path):
         assert stream.read() == b"data"
 
 
+def test_put_file_from_symlink(fs, plain_remote_dir, tmp_path):
+    (tmp_path / "local.txt").write_bytes(b"data")
+    link = tmp_path / "link.txt"
+    link.symlink_to("local.txt")
+    path = Path(plain_remote_dir, "file.txt")
+    fs.put_file(str(link), str(path))
+    assert not path.is_symlink()
+    assert path.read_bytes() == b"data"
+
+
+def test_put_recursive_without_following_symlinks(
+    fs, plain_remote_dir, tmp_path
+):
+    (tmp_path / "private.txt").write_bytes(b"private")
+    (tmp_path / "tree").mkdir()
+    (tmp_path / "tree" / "link.txt").symlink_to("../private.txt")
+    remote = plain_remote_dir + "/tree/"
+    fs.put(f"{tmp_path}/tree/", remote, recursive=True, follow_symlinks=False)
+    assert os.readlink(remote + "link.txt") == "../private.txt"
+
+
 @pytest.fixture
 def makedirs_calls(monkeypatch):
     calls = []
@@ -1101,6 +1122,7 @@ def test_get_recursive(fs, remote_dir, plain_remote_dir, tmp_path):
     (remote / "empty").mkdir()
     (remote / "a.txt").write_bytes(b"a")
     (remote / "dir" / "b.txt").write_bytes(b"b")
+    (remote / "link.txt").symlink_to("a.txt")
     local = tmp_path / "local"
 
     fs.get(remote_dir + "/", str(local) + "/", recursive=True)
@@ -1108,6 +1130,8 @@ def test_get_recursive(fs, remote_dir, plain_remote_dir, tmp_path):
     assert (local / "a.txt").read_bytes() == b"a"
     assert (local / "dir" / "b.txt").read_bytes() == b"b"
     assert (local / "empty").is_dir()
+    assert not (local / "link.txt").is_symlink()
+    assert (local / "link.txt").read_bytes() == b"a"
 
 
 def test_concurrency_for_raw_commands(fs, remote_dir):
