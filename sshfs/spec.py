@@ -588,12 +588,16 @@ class SSHFileSystem(AsyncFileSystem):
         return SSHFile(self, path, *args, **kwargs)
 
     @wrap_exceptions
-    async def _cat_file(self, path, **kwargs):
-        """Asynchronously fetch the contents of a file"""
+    async def _cat_file(self, path, start=None, end=None, **kwargs):
+        """Asynchronously fetch the bytes content[start:end] of a file"""
         path = self._strip_protocol(path)
-        async with self._pool.get() as channel:
-            async with channel.open(path, "rb") as f:
+        async with self._pool.get() as channel, channel.open(path, "rb") as f:
+            if start is None and end is None:
                 return await f.read()
+            # Reads past the end of a growing file can return NUL bytes
+            size = (await f.stat()).size
+            start, end, _ = slice(start, end).indices(size)
+            return await f.read(end - start, start) if start < end else b""
 
     @wrap_exceptions
     async def _pipe_file(

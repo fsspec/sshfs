@@ -14,6 +14,7 @@ from types import SimpleNamespace
 
 import asyncssh
 import fsspec
+import mockssh.sftp
 import pytest
 from asyncssh import OPEN_REQUEST_SESSION_FAILED, ChannelOpenError
 from asyncssh.sftp import (
@@ -1172,6 +1173,75 @@ def test_cat_file_sync(fs, remote_dir, plain_remote_dir):
     assert (
         read_content == test_content
     ), "The content read from the file does not match the content written."
+
+
+@pytest.mark.parametrize(
+    "start, end",
+    [
+        (3, 10),
+        (3, None),
+        (None, 5),
+        (3, 0),
+        (-6, -1),
+        (-100, None),
+        (15, 100),
+        (100, None),
+    ],
+)
+def test_cat_file_range(fs, plain_remote_dir, start, end):
+    content = b"0123456789abcdefghij"
+    path = Path(plain_remote_dir) / "a.txt"
+    path.write_bytes(content)
+    assert fs.cat_file(str(path), start=start, end=end) == content[start:end]
+
+
+def test_cat_file_range_reads_only_the_range(
+    fs, plain_remote_dir, monkeypatch
+):
+    # Larger than one SFTP read, so the range takes several requests
+    content = secrets.token_bytes(500_000)
+    path = Path(plain_remote_dir) / "a.bin"
+    path.write_bytes(content)
+
+    lengths = []
+    original_read = mockssh.sftp.SFTPHandle.read
+
+    def read(self, offset, length):
+        lengths.append(length)
+        return original_read(self, offset, length)
+
+    monkeypatch.setattr(mockssh.sftp.SFTPHandle, "read", read)
+
+    # Compared outside the assert, since pytest's diff of them is huge
+    data = fs.cat_file(str(path), start=1000, end=301_000)
+    matches = data == content[1000:301_000]
+    assert matches
+    assert sum(lengths) == 300_000
+
+
+def test_cat_file_range_past_end_of_growing_file(
+    fs, plain_remote_dir, monkeypatch
+):
+    path = Path(plain_remote_dir) / "a.log"
+    path.write_bytes(b"x" * 1000)
+    original_read = mockssh.sftp.SFTPHandle.read
+
+    def read(self, offset, length):
+        data = original_read(self, offset, length)
+        if offset > 1000:
+            # The file grows right after a read past its end
+            path.write_bytes(b"x" * 100_000)
+        return data
+
+    monkeypatch.setattr(mockssh.sftp.SFTPHandle, "read", read)
+    assert b"\0" not in fs.cat_file(str(path), start=0, end=100_000)
+
+
+def test_cat_ranges(fs, plain_remote_dir):
+    path = Path(plain_remote_dir) / "a.txt"
+    path.write_bytes(b"0123456789")
+    ranges = fs.cat_ranges([str(path)] * 2, [0, -4], [5, None])
+    assert ranges == [b"01234", b"6789"]
 
 
 def test_pipe_file(fs, remote_dir):
