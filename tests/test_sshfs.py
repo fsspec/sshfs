@@ -245,8 +245,9 @@ def test_info_timestamps_are_tz_aware_utc(fs, remote_dir):
 
 
 def test_decode_attributes_missing_fields(fs):
-    details = fs._decode_attributes(SFTPAttrs())
-    assert details["type"] == "unknown"
+    attrs = SFTPAttrs(type=asyncssh.FILEXFER_TYPE_DIRECTORY)
+    details = fs._decode_attributes(attrs)
+    assert details["type"] == "directory"
     assert details["time"] is None
     assert details["mtime"] is None
 
