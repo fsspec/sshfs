@@ -19,6 +19,7 @@ def test_config(tmpdir):
         HostName ssh.iterative.ai
         User batuhan
         Port 888
+        HostKeyAlias ssh-alias
         IdentityFile ~/.ssh/id_rsa_it
     """,
     )
@@ -26,6 +27,7 @@ def test_config(tmpdir):
     assert config.get("Hostname") == "ssh.iterative.ai"
     assert config.get("User") == "batuhan"
     assert config.get("Port") == 888
+    assert config.get("HostKeyAlias") == "ssh-alias"
     assert config.get("IdentityFile") == ["~/.ssh/id_rsa_it"]
 
 

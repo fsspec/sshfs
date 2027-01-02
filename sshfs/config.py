@@ -24,33 +24,11 @@ def parse_config(
         with suppress(KeyError, OSError):
             local_user = getpass.getuser()
 
-    last_config = None
-    reload = False
-
     version = tuple(map(int, asyncssh.__version__.split(".")))
-    if version < (2, 19, 0):
-        return SSHClientConfig.load(
-            last_config,
-            config_files,
-            reload,
-            local_user,
-            user,
-            host,
-            port,
-        )
-    canonical = False
-    final = False
-    # asyncssh 2.26.0 added host_key_alias and tunnel, () means not set
-    extra = ((), ()) if version >= (2, 26, 0) else ()
-    return SSHClientConfig.load(
-        last_config,
-        config_files,
-        reload,
-        canonical,
-        final,
-        local_user,
-        user,
-        host,
-        port,
-        *extra,
-    )
+    args = [None, config_files, False]  # last_config, config_paths, reload
+    if version >= (2, 19, 0):
+        args += [False, False]  # canonical, final
+    args += [local_user, user, host, port]
+    if version >= (2, 26, 0):
+        args += [(), ()]  # host_key_alias, tunnel: () means not set
+    return SSHClientConfig.load(*args)
