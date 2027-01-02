@@ -1180,6 +1180,18 @@ def test_create_without_overwriting(fs, plain_remote_dir, tmp_path, upload):
     assert fs.cat_file(path) == b"data"
 
 
+def test_create_without_following_symlinks(fs, plain_remote_dir, tmp_path):
+    link = tmp_path / "link.txt"
+    link.symlink_to("local.txt")
+    path = plain_remote_dir + "/new/link.txt"
+    options = {"mode": "create", "follow_symlinks": False}
+    fs.put_file(str(link), path, **options)
+    assert os.readlink(path) == "local.txt"
+
+    with pytest.raises(FileExistsError):
+        fs.put_file(str(link), path, **options)
+
+
 def test_put_file_create_progress(fs, remote_dir, tmp_path):
     local = tmp_path / "local.txt"
     local.write_bytes(b"data")

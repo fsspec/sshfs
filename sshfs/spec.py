@@ -333,6 +333,17 @@ class SSHFileSystem(AsyncFileSystem):
                 follow_symlinks=follow_symlinks,
             )
 
+        async def create_symlink(channel):
+            try:
+                await channel.symlink(os.readlink(lpath), rpath)
+            except SFTPFailure as exc:
+                # SFTP v3 has no error code for a path that exists
+                if await channel.lexists(rpath):
+                    raise FileExistsError(
+                        errno.EEXIST, os.strerror(errno.EEXIST), rpath
+                    ) from exc
+                raise
+
         async def write(remote):
             with open(lpath, "rb") as local:
                 if callback:
@@ -342,7 +353,9 @@ class SSHFileSystem(AsyncFileSystem):
                     if callback:
                         callback.relative_update(len(data))
 
-        if mode == "create":
+        if mode == "create" and not follow_symlinks and os.path.islink(lpath):
+            put = create_symlink
+        elif mode == "create":
             put = partial(
                 self._create_file, rpath, write, block_size=block_size
             )
