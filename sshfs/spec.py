@@ -317,8 +317,11 @@ class SSHFileSystem(AsyncFileSystem):
         block_size=WRITE_BLOCK_SIZE,
         callback=None,
         mode="overwrite",
+        follow_symlinks=True,
         **kwargs,
     ):
+        """Upload a local file. With follow_symlinks=False, a symlink is
+        copied as a symlink, instead of the file that it points to."""
         rpath = self._strip_protocol(rpath)
 
         async def put(channel):
@@ -327,6 +330,7 @@ class SSHFileSystem(AsyncFileSystem):
                 rpath,
                 block_size=block_size,
                 progress_handler=as_progress_handler(callback),
+                follow_symlinks=follow_symlinks,
             )
 
         async def write(remote):
@@ -356,6 +360,7 @@ class SSHFileSystem(AsyncFileSystem):
                     rpath,
                     block_size=block_size,
                     progress_handler=as_progress_handler(callback),
+                    follow_symlinks=True,
                 )
             except (SFTPFailure, SFTPFileIsADirectory):
                 # fsspec's recursive get passes directories too
