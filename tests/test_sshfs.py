@@ -997,6 +997,17 @@ def test_put_file_from_symlink(fs, plain_remote_dir, tmp_path):
     assert path.read_bytes() == b"data"
 
 
+def test_put_recursive_without_following_symlinks(
+    fs, plain_remote_dir, tmp_path
+):
+    (tmp_path / "private.txt").write_bytes(b"private")
+    (tmp_path / "tree").mkdir()
+    (tmp_path / "tree" / "link.txt").symlink_to("../private.txt")
+    remote = plain_remote_dir + "/tree/"
+    fs.put(f"{tmp_path}/tree/", remote, recursive=True, follow_symlinks=False)
+    assert os.readlink(remote + "link.txt") == "../private.txt"
+
+
 @pytest.fixture
 def makedirs_calls(monkeypatch):
     calls = []
