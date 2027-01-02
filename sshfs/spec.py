@@ -2,7 +2,6 @@ import asyncio
 import errno
 import os
 import posixpath
-import stat
 import weakref
 from contextlib import AsyncExitStack, suppress
 from datetime import UTC, datetime
@@ -40,6 +39,13 @@ async_methods.append("_mv")
 # and the rest (generally 8) for SFTP.
 _SHELL_CHANNELS = 2
 _DEFAULT_MAX_SESSIONS = 10
+
+# SFTP v4 and later don't send the file type in the permissions
+_FILE_TYPES = {
+    asyncssh.FILEXFER_TYPE_DIRECTORY: "directory",
+    asyncssh.FILEXFER_TYPE_REGULAR: "file",
+    asyncssh.FILEXFER_TYPE_SYMLINK: "link",
+}
 
 
 def _quote(path):
@@ -239,18 +245,9 @@ class SSHFileSystem(AsyncFileSystem):
         return self._client
 
     def _decode_attributes(self, attributes):
-        if stat.S_ISDIR(attributes.permissions):
-            kind = "directory"
-        elif stat.S_ISREG(attributes.permissions):
-            kind = "file"
-        elif stat.S_ISLNK(attributes.permissions):
-            kind = "link"
-        else:
-            kind = "unknown"
-
         return {
             "size": attributes.size,
-            "type": kind,
+            "type": _FILE_TYPES.get(attributes.type, "unknown"),
             "gid": attributes.gid,
             "uid": attributes.uid,
             "time": (
