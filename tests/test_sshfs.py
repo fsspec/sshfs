@@ -14,7 +14,7 @@ from types import SimpleNamespace
 
 import asyncssh
 import fsspec
-import paramiko
+import mockssh.sftp
 import pytest
 from asyncssh import OPEN_REQUEST_SESSION_FAILED, ChannelOpenError
 from asyncssh.sftp import (
@@ -1204,13 +1204,13 @@ def test_cat_file_range_reads_only_the_range(
     path.write_bytes(content)
 
     lengths = []
-    original_read = paramiko.SFTPHandle.read
+    original_read = mockssh.sftp.SFTPHandle.read
 
     def read(self, offset, length):
         lengths.append(length)
         return original_read(self, offset, length)
 
-    monkeypatch.setattr(paramiko.SFTPHandle, "read", read)
+    monkeypatch.setattr(mockssh.sftp.SFTPHandle, "read", read)
 
     # Compared outside the assert, since pytest's diff of them is huge
     data = fs.cat_file(str(path), start=1000, end=301_000)
@@ -1224,7 +1224,7 @@ def test_cat_file_range_past_end_of_growing_file(
 ):
     path = Path(plain_remote_dir) / "a.log"
     path.write_bytes(b"x" * 1000)
-    original_read = paramiko.SFTPHandle.read
+    original_read = mockssh.sftp.SFTPHandle.read
 
     def read(self, offset, length):
         data = original_read(self, offset, length)
@@ -1233,7 +1233,7 @@ def test_cat_file_range_past_end_of_growing_file(
             path.write_bytes(b"x" * 100_000)
         return data
 
-    monkeypatch.setattr(paramiko.SFTPHandle, "read", read)
+    monkeypatch.setattr(mockssh.sftp.SFTPHandle, "read", read)
     assert b"\0" not in fs.cat_file(str(path), start=0, end=100_000)
 
 
