@@ -64,6 +64,24 @@ def wrap_exceptions(func):
     return wrapper
 
 
+async def open_on_channel(channel, path, mode, **kwargs):
+    """Open a file, or raise FileExistsError if mode is "x" and it exists."""
+    # Mode "x" tries twice, as the file can be deleted before the check
+    for last_try in (False, True):
+        try:
+            return await channel.open(path, mode, **kwargs)
+        except SFTPFailure as exc:
+            if "x" not in mode:
+                raise
+            # SFTP v3 has no error code for a file that exists
+            if await channel.lexists(path):
+                raise FileExistsError(
+                    errno.EEXIST, _FILE_EXISTS, path
+                ) from exc
+            if last_try:
+                raise
+
+
 def _mirror_method(method):
     async def _method(self, *args, **kwargs):
         wrapped_meth = getattr(self._file, method)

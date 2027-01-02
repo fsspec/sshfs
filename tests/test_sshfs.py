@@ -7,7 +7,6 @@ import shutil
 import stat
 import warnings
 from concurrent import futures
-from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from importlib.metadata import entry_points
 from pathlib import Path
@@ -1187,6 +1186,77 @@ def test_pipe_file(fs, remote_dir):
         ), "The data read from the file does not match the data written."
 
 
+def pipe_file(fs, tmp_path, path, data, **kwargs):
+    fs.pipe_file(path, data, **kwargs)
+
+
+def put_file(fs, tmp_path, path, data, **kwargs):
+    local = tmp_path / "local.txt"
+    local.write_bytes(data)
+    fs.put_file(str(local), path, **kwargs)
+
+
+@pytest.mark.parametrize("upload", [pipe_file, put_file])
+def test_create_after_file_exists_keeps_it(fs, remote_dir, tmp_path, upload):
+    path = remote_dir + "/new/file.txt"
+    upload(fs, tmp_path, path, b"first", mode="create")
+    with pytest.raises(FileExistsError):
+        upload(fs, tmp_path, path, b"second", mode="create")
+    assert fs.cat_file(path) == b"first"
+
+    upload(fs, tmp_path, path, b"third")
+    assert fs.cat_file(path) == b"third"
+
+
+@pytest.mark.parametrize("upload", [pipe_file, put_file])
+def test_create_existing_directory(fs, plain_remote_dir, tmp_path, upload):
+    with pytest.raises(FileExistsError):
+        upload(fs, tmp_path, plain_remote_dir, b"data", mode="create")
+
+
+@pytest.mark.parametrize("upload", [pipe_file, put_file])
+def test_create_without_overwriting(fs, plain_remote_dir, tmp_path, upload):
+    # New files are read-only, so they can't be opened again for writing
+    umask = os.umask(0o222)
+    try:
+        path = plain_remote_dir + "/file.txt"
+        upload(fs, tmp_path, path, b"data", mode="create")
+    finally:
+        os.umask(umask)
+    assert fs.cat_file(path) == b"data"
+
+
+def test_create_without_following_symlinks(fs, plain_remote_dir, tmp_path):
+    link = tmp_path / "link.txt"
+    link.symlink_to("local.txt")
+    path = plain_remote_dir + "/new/link.txt"
+    options = {"mode": "create", "follow_symlinks": False}
+    fs.put_file(str(link), path, **options)
+    assert os.readlink(path) == "local.txt"
+
+    existing = plain_remote_dir + "/file.txt"
+    fs.pipe_file(existing, b"data")
+    with pytest.raises(asyncssh.SFTPFailure):
+        fs.put_file(str(link), existing, **options)
+    assert fs.cat_file(existing) == b"data"
+
+
+def test_put_file_create_progress(fs, remote_dir, tmp_path):
+    local = tmp_path / "local.txt"
+    local.write_bytes(b"data")
+    callback = fsspec.Callback()
+    path = remote_dir + "/file.txt"
+    fs.put_file(str(local), path, callback=callback, mode="create")
+    assert (callback.size, callback.value) == (4, 4)
+
+
+def test_create_from_directory_leaves_no_file(fs, plain_remote_dir, tmp_path):
+    path = plain_remote_dir + "/file.txt"
+    with pytest.raises(IsADirectoryError):
+        fs.put_file(str(tmp_path), path, mode="create")
+    assert not fs.exists(path)
+
+
 def test_pipe_file_existing_directory(fs, plain_remote_dir, makedirs_calls):
     fs.pipe_file(plain_remote_dir + "/a.txt", b"data")
     assert makedirs_calls == []
@@ -1230,12 +1300,17 @@ def test_pipe_file_top_level_path(fs, monkeypatch):
         def __init__(self, path):
             self.path = path
 
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc_info):
+            pass
+
         async def write(self, data):
             written[self.path] = data
 
-    @asynccontextmanager
     async def open(self, path, mode):
-        yield File(path)
+        return File(path)
 
     monkeypatch.setattr(SFTPClient, "open", open)
     fs.pipe_file("/a.txt", b"data")
