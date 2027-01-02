@@ -7,6 +7,7 @@ from sshfs.utils import (
     READ_BLOCK_SIZE,
     WRITE_BLOCK_SIZE,
     _mirror_method,
+    open_on_channel,
     wrap_exceptions,
 )
 
@@ -73,7 +74,8 @@ class SSHFile(io.IOBase):
                 self.blocksize = (
                     self._determine_block_size(channel) * self.max_requests
                 )
-            return await channel.open(
+            return await open_on_channel(
+                channel,
                 self.path,
                 self.mode,
                 block_size=self.blocksize // self.max_requests,
